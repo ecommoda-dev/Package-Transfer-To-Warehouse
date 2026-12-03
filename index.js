@@ -78,7 +78,7 @@
 //    — صفر قيمة `type` جديدة، فـRule 7 مالهاش نطاق جديد هنا.
 const TOOL_NAME      = 'metafields_change';
 const SOURCE_TOOL    = 'package_transfer_to_warehouse';
-const WORKER_VERSION = '1.13.0';
+const WORKER_VERSION = '1.14.0';
 
 // ══════════════════════════════════════════════════════════════
 // §CONSTANTS
@@ -138,7 +138,21 @@ function parseMode(body) {
 //    الحيّ ويقارنه، فتغيير التعريف من الأدمن بيبان في ٥ ثواني بدل ما يطلع
 //    كفشل كتابة غامض على أول سكانة.
 const WA_KEY      = { s1: 'package_whereabouts_s1', s2: 'package_whereabouts_s2' };
-const WA_VALUES   = { WAREHOUSE: 'Warehouse', OFFICE: 'Office', COURIER: 'Courier' };
+const WA_VALUES   = { WAREHOUSE: 'Warehouse', OFFICE: 'Office', COURIER: 'Courier', CLIENT: 'Client' };
+// 🔴 v1.14.0 (Rule 17): `Client` قيمة حقيقية على `_s1` **بس** (تسليم S1 بيكتبها — `Order-Status-Updater` v4.9.1+
+//    وwebhook بوسطة). `_s2` مالوش `Client`. قبلها أوردر مسلَّم ثم مرتجع كان بيطلع «قيمة غير معروفة» إنذار كاذب.
+function isKnownWhereabouts(machine, v) {
+  if (v === WA_VALUES.WAREHOUSE || v === WA_VALUES.OFFICE || v === WA_VALUES.COURIER) return true;
+  return machine === 's1' && v === WA_VALUES.CLIENT;
+}
+// 🔴 v1.14.0 (Rule 13/16): سبب حجب الزون بالاسم — `zone_missing` (فاضي/BLANK = لسه ما اتقررش) مش `zone_unknown`
+//    (قيمة بره القايمة). الاتنين حجب زي ما كان؛ التمييز تشخيصي بس. ⛔ مفيش استنتاج زون من العنوان.
+const ZONE_KNOWN = new Set(['Cairo+Giza', 'Other_Regions', 'Show_Room']);
+function zoneBlockCode(zone) {
+  const z = String(zone || '').trim();
+  if (!z || z === 'BLANK') return 'zone_missing';
+  return ZONE_KNOWN.has(z) ? 'zone' : 'zone_unknown';
+}
 const WA_TYPE     = 'single_line_text_field';
 
 // 🔴 **القيمة المكتوبة** — `Warehouse` مش `Office`. ثابت مسمّى عشان مايتكتبش
@@ -184,7 +198,7 @@ const OFFICE_TAG = { s1: 'in_OFFICE_S1', s2: 'in_OFFICE_S2' };
 // ─── §CONSTANTS::caps — سلسلة السقوف التلاتة (worker-builder ⑪) ───
 // ① الواجهة    CHUNK                = —    ← مفيش دفعة: السكان **فوري**، أوردر لكل نداء
 // ② الـ Worker  MAX_BATCH            = —    ← مفيش endpoint بياخد مصفوفة
-// ③ شوبيفاي     QUEUE_PAGE_SIZE=50 · S2_CYCLE_CHUNK=50 · CHECK_PAGE_SIZE=250
+// ③ شوبيفاي     QUEUE_PAGE_SIZE=50 · S2_CYCLE_CHUNK=8 · CHECK_PAGE_SIZE=250
 //
 // 🔴 **v1.13.0: الطابور استعلام واحد بالتاج بكل الحقول** (التمريرتين `STEP1`/`STEP2` اتشالوا — كانوا موجودين
 //    عشان التمريرة الأولى بتمسح آلاف بحقول قليلة؛ مع التاج النتيجة نفسها عشرات فالتمريرة الأولى بقت
@@ -195,7 +209,7 @@ const OFFICE_TAG = { s1: 'in_OFFICE_S1', s2: 'in_OFFICE_S2' };
 //    لو طلع عالي نزّل `QUEUE_PAGE_SIZE` لـ٢٥.
 const QUEUE_PAGE_SIZE = 50;    // صفحة الطابور — كل `ORDER_FIELDS`
 const QUEUE_MAX_PAGES = 20;    // حارس حلقة — ٥٠×٢٠ = ١٬٠٠٠ أوردر (المتوقع عشرات)؛ لو اتضرب `truncated`
-const S2_CYCLE_CHUNK  = 50;    // استعلام نوع دورة S2 — نفس الرقم المقاس آمن
+const S2_CYCLE_CHUNK  = 8;     // استعلام نوع دورة S2 (returns + agreements) — ٨ بالظبط: ١٠ = تكلفة 1022 > سقف 1000 (classification-rules §2-D)
 const CHECK_PAGE_SIZE = 250;   // فحص التطابق — حقول خفيفة (`CHECK_QUERY`)
 const CHECK_MAX_PAGES = 100;   // ٢٥٬٠٠٠ لكل سلسلة — حارس حلقة، والاقتطاع بيتعلن
 const SHOPIFY_API_VERSION = '2026-01';
@@ -752,25 +766,79 @@ query WarehouseS2Cycle($ids: [ID!]!) {
   nodes(ids: $ids) {
     ... on Order {
       id
+      name
       returns(first: 10) {
-        nodes { id status createdAt exchangeLineItems(first: 1) { nodes { id } } }
+        pageInfo { hasNextPage }
+        nodes { id status createdAt closedAt }
+      }
+      agreements(first: 50) {
+        pageInfo { hasNextPage }
+        nodes {
+          id reason happenedAt
+          ... on ReturnAgreement { return { id } }
+          sales(first: 50) { nodes { actionType lineType quantity ... on ProductSale { lineItem { id } } } }
+        }
       }
     }
   }
 }`;
 
+// 🔴 v1.14.0 — **النوع من دفتر المبيعات (`order.agreements`) مش من `exchangeLineItems`** (قاعدة ٨ ·
+//    classification-rules §2-D). نسخة non-throwing من `readCycleTypes()` v1.11.1: دفتر أو `returns` مقصوص
+//    (`hasNextPage`) = النوع **غير معروف** (`null`) بدل رمي يوقّع الدفعة كلها — وفي الواجهة «استبدال/استرجاع».
+//    ⛔ أوردر بلا سجل في الدفتر (`NO_AGREEMENT` — لسه ما اتعالجش) = غير معروف، **مش** استرجاع. متخمّنش.
+//    ⚠️ `agreements(first: 50)` فيها `sales(first: 50)` — التكلفة ≈ 129 للأوردر، فالدفعة ٨ (`S2_CYCLE_CHUNK`).
+const gidNum = gid => Number(String(gid).split('/').pop());
+const byTimeThenId = (ta, tb, a, b) => String(ta).localeCompare(String(tb)) || (gidNum(a.id) - gidNum(b.id));
+
+function readCycleTypes(order) {
+  if (order.returns?.pageInfo?.hasNextPage || order.agreements?.pageInfo?.hasNextPage)
+    return { cycles: [], truncated: true };
+  const productSales = ag => (ag.sales?.nodes || []).filter(s => s.lineType === 'PRODUCT');
+  const outgoingQty  = ag => productSales(ag)
+    .filter(s => s.actionType === 'ORDER' && s.quantity > 0).reduce((n, s) => n + s.quantity, 0);
+  const ags = [...(order.agreements?.nodes || [])]
+    .sort((a, b) => byTimeThenId(a.happenedAt, b.happenedAt, a, b));
+  const cycles = (order.returns?.nodes || [])
+    .filter(r => !['CANCELED', 'DECLINED'].includes(r.status))
+    .sort((a, b) => byTimeThenId(a.createdAt, b.createdAt, a, b));
+  return { truncated: false, cycles: cycles.map(r => {
+    const i = ags.findIndex(a => a.reason === 'RETURN' && a.return?.id === r.id);
+    if (i === -1) return { returnId: r.id, createdType: null, finalType: null, flags: ['NO_AGREEMENT'] };
+    const before  = new Set(ags.slice(0, i).flatMap(a => productSales(a).map(s => s.lineItem?.id)).filter(Boolean));
+    const editQty = ag => productSales(ag)
+      .filter(s => s.actionType === 'ORDER' || s.actionType === 'RETURN')
+      .filter(s => !(s.quantity < 0 && before.has(s.lineItem?.id)))
+      .reduce((n, s) => n + (s.quantity || 0), 0);
+    const nextRet = ags.findIndex((a, j) => j > i && a.reason === 'RETURN');
+    const edits   = ags.slice(i + 1, nextRet === -1 ? ags.length : nextRet).filter(a => a.reason === 'ORDER_EDIT');
+    const created = outgoingQty(ags[i]);
+    const net     = created + edits.reduce((n, a) => n + editQty(a), 0);
+    const createdType = created > 0 ? 'EXCHANGE' : 'RETURN';
+    const finalType   = net     > 0 ? 'EXCHANGE' : 'RETURN';
+    const flags = [];
+    if (edits.length)              flags.push('EDITED_AFTER_RETURN');
+    if (createdType !== finalType) flags.push('TYPE_CONFLICT');
+    const afterClose = r.closedAt ? edits.filter(a => a.happenedAt > r.closedAt) : [];
+    if (afterClose.length)                   flags.push('EDIT_AFTER_CLOSE');
+    if (afterClose.length && nextRet !== -1) flags.push('EDIT_BETWEEN_CYCLES');
+    return { returnId: r.id, createdType, finalType, outgoingQty: net, flags };
+  }) };
+}
+
+// gid → { type: 'exchange' | 'return' | null, flags: [] } — **أحدث** دورة (قاعدة ١٥). الأعلام بتتعلّم بس (قاعدة ١٣).
 async function fetchS2CycleTypes(env, token, gids, costLog) {
-  const out = new Map();   // gid → 'exchange' | 'return' | null
+  const out = new Map();
   for (let i = 0; i < gids.length; i += S2_CYCLE_CHUNK) {
     const data = await shopifyGQL(env, token, S2_CYCLE_QUERY,
       { ids: gids.slice(i, i + S2_CYCLE_CHUNK) }, 'warehouseS2Cycle', costLog);
     for (const n of (data.data?.nodes || [])) {
       if (!n) continue;
-      const live = (n.returns?.nodes || [])
-        .filter(r => r.status !== 'CANCELED' && r.status !== 'DECLINED')
-        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-      const cur = live[0];
-      out.set(n.id, !cur ? null : ((cur.exchangeLineItems?.nodes || []).length ? 'exchange' : 'return'));
+      const { cycles, truncated } = readCycleTypes(n);
+      if (truncated) { out.set(n.id, { type: null, flags: ['AGREEMENTS_TRUNCATED'] }); continue; }
+      const cur = cycles[cycles.length - 1];
+      out.set(n.id, !cur ? { type: null, flags: [] }
+        : { type: cur.finalType ? cur.finalType.toLowerCase() : null, flags: cur.flags || [] });
     }
   }
   return out;
@@ -828,7 +896,11 @@ async function handleReadyQueue(env, request) {
   if (s2Rows.length) {
     try {
       const cyc = await fetchS2CycleTypes(env, token, s2Rows.map(o => o.orderGid), costLog);
-      for (const o of s2Rows) o.s2Cycle = cyc.get(o.orderGid) ?? null;
+      for (const o of s2Rows) {
+        const c = cyc.get(o.orderGid);
+        o.s2Cycle = c?.type ?? null;
+        if (c?.flags?.length) o.s2CycleFlags = c.flags;
+      }
     } catch (e) {
       cycleTypeFailed = String(e?.message || e).slice(0, 200);
       for (const o of s2Rows) o.s2Cycle = null;
@@ -1090,7 +1162,7 @@ function evaluate(o, mode = MODE.RETURNED) {
              + '(«قسم مرتجعات بوسطة»)، وعهدة الطرد مابتتسجّلش على شحنات بوسطة' };
   }
   if (!ZONE_IN_SCOPE.has(o.zone || '')) {
-    return { level: 'blocked', code: 'zone', machine: null,
+    return { level: 'blocked', code: zoneBlockCode(o.zone), machine: null,
       message: `الزون «${o.zone || 'فاضي'}» مش من نطاق الأداة — النطاق: قاهرة+جيزة أو شو روم` };
   }
 
@@ -1139,7 +1211,7 @@ function evaluate(o, mode = MODE.RETURNED) {
     return { level: 'already', code: 'already_warehouse', machine,
       message: 'الطرد ده مسجّل في المخزن خلاص — مفيش حاجة كانت مطلوبة' };
   }
-  if (cur && cur !== WA_VALUES.OFFICE && cur !== WA_VALUES.COURIER) {
+  if (cur && !isKnownWhereabouts(machine, cur)) {
     // Rule 13 — قيمة بره قايمة الاختيار: **بلّغ عنها، متحركهاش في صمت**
     warnings.push(`عهدة الطرد فيها قيمة غير معروفة: «${cur}»`);
   }
@@ -1189,7 +1261,7 @@ function evaluateEdited(o, mode) {
       return { level: 'blocked', code: 'bosta', machine: null, mode,
         message: 'الأوردر ده بوسطة — مكانه تاب «تحويل بوسطة»' };
     if (!ZONE_IN_SCOPE.has(o.zone || ''))
-      return { level: 'blocked', code: 'zone', machine: null, mode,
+      return { level: 'blocked', code: zoneBlockCode(o.zone), machine: null, mode,
         message: `الزون «${o.zone || 'فاضي'}» مش من نطاق الأداة — النطاق: قاهرة+جيزة أو شو روم` };
   }
 
@@ -1217,7 +1289,7 @@ function evaluateEdited(o, mode) {
   if (cur === WA_VALUES.WAREHOUSE)
     return { level: 'already', code: 'already_warehouse', machine, mode,
       message: 'الطرد ده مسجّل في المخزن خلاص — مفيش حاجة كانت مطلوبة' };
-  if (cur && cur !== WA_VALUES.OFFICE && cur !== WA_VALUES.COURIER)
+  if (cur && !isKnownWhereabouts(machine, cur))
     warnings.push(`عهدة الطرد فيها قيمة غير معروفة: «${cur}»`);
 
   // ⑥ الحالات الشاذة — بإقرار
@@ -1281,24 +1353,27 @@ mutation RemoveOfficeTag($id: ID!, $tags: [String!]!) {
   }
 }`;
 
+const TAG_ATTEMPTS = 2;   // v1.14.0 — نفس `Order-Status-Updater` (package-whereabouts §8.1)
 async function removeOfficeTag(env, token, orderGid, machine) {
   const tag = OFFICE_TAG[machine];
-  try {
-    const data = await shopifyGQL(env, token, TAGS_REMOVE, { id: orderGid, tags: [tag] }, 'tagsRemove');
-    const res  = data.data?.tagsRemove;
-    const errs = res?.userErrors || [];
-    if (errs.length) throw new Error(errs.map(e => e.message).join(' | '));
-    if (!res?.node?.id) throw new Error('شوبيفاي ما أكدتش الشيل (مفيش node راجع)');
-    return { ok: true, tag };
-  } catch (e) {
-    return { ok: false, tag, error: String(e?.message || e).slice(0, 200) };
+  let lastErr = null;
+  for (let attempt = 1; attempt <= TAG_ATTEMPTS; attempt++) {
+    try {
+      const data = await shopifyGQL(env, token, TAGS_REMOVE, { id: orderGid, tags: [tag] }, 'tagsRemove');
+      const res  = data.data?.tagsRemove;
+      const errs = res?.userErrors || [];
+      if (errs.length) throw new Error(errs.map(e => e.message).join(' | '));
+      if (!res?.node?.id) throw new Error('شوبيفاي ما أكدتش الشيل (مفيش node راجع)');
+      return { ok: true, tag, attempts: attempt };
+    } catch (e) { lastErr = String(e?.message || e).slice(0, 200); }
   }
+  return { ok: false, tag, attempts: TAG_ATTEMPTS, error: lastErr };
 }
 function untagWarning(u) {
   return `العهدة اتكتبت «في المخزن» لكن تاج ${u.tag} ما اتشالش (${u.error}) — شيله من الأدمن، وإلا هيظهر في «فحص التاج»`;
 }
 function officeTagExtra(u) {
-  return u ? { tag: u.tag, removed: u.ok, ...(u.ok ? {} : { error: u.error }) } : undefined;
+  return u ? { tag: u.tag, removed: u.ok, attempts: u.attempts, ...(u.ok ? {} : { error: u.error }) } : undefined;
 }
 
 // ─── §SCAN::handleScan ───
@@ -1345,6 +1420,10 @@ async function handleScan(env, request) {
   // ③ مرفوض / خلاص متعمل — صف بلا أي لمسة على شوبيفاي
   if (v.level === 'blocked' || v.level === 'already') {
     const result = v.level === 'already' ? 'already' : 'rejected';
+    // 🔴 v1.14.0 (Rule 17 · §8.1): `already` = العهدة `Warehouse` أصلاً، فأي تاج `in_OFFICE_Sx` باقي = زيادة
+    //    (أداة تانية كتبت `Warehouse` وسابته). الشيل idempotent وآمن (تاج زيادة هو الاتجاه الآمن) — فبنشيله.
+    //    مفيش كتابة ميتافيلد هنا، فالنتيجة تفضل `already`، وفشل الشيل أثر في D1 + `officeTag` في الرد.
+    const officeTag = v.level === 'already' ? await removeOfficeTag(env, token, order.orderGid, v.machine) : null;
     const logged = await safeLog(env, {
       tool: TOOL_NAME, type: 'rejected', employee,
       orderId: order.orderId, orderName: order.orderName,
@@ -1352,10 +1431,11 @@ async function handleScan(env, request) {
       notes: v.message,
       extra: { sourceTool: SOURCE_TOOL, result, stage: 'lookup', code: v.code,
                machine: machineLabel(v.machine), mode,
-               zone: order.zone, courier: order.courier, s1: order.s1, s2: order.s2 },
+               zone: order.zone, courier: order.courier, s1: order.s1, s2: order.s2,
+               officeTag: officeTagExtra(officeTag) },
     });
     return json({ ok: true, result, code: v.code, message: v.message,
-      order, machine: v.machine, ...logged }, 200, request);
+      order, machine: v.machine, officeTag: officeTagExtra(officeTag), ...logged }, 200, request);
   }
 
   // ④ الكتابة
@@ -1488,6 +1568,7 @@ query OrderItemsS2($id: ID!) {
   order(id: $id) {
     id
     returns(first: 10) {
+      pageInfo { hasNextPage }
       nodes {
         id status createdAt
         returnLineItems(first: 50) {
@@ -1519,10 +1600,13 @@ async function fetchOrderItems(env, token, orderGid, machine) {
   const map = new Map();
 
   if (machine === 's2') {
+    // 🔴 v1.14.0: `returns(first: 10)` بيقطع بعد ١٠ دورات من غير خطأ (والترتيب الأقدم أولًا فالأحدث هي الضايعة) —
+    //    القطع من دورة غلط أسوأ من «ما قدرناش نحدد»، فالاقتطاع = fail-closed (`items = []` ← تأكيد يدوي).
+    if (o.returns?.pageInfo?.hasNextPage) return { items: [], cycleKey: null, itemsSource: 'truncated' };
     const live = (o.returns?.nodes || [])
       .filter(r => r.status !== 'CANCELED' && r.status !== 'DECLINED')
-      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-    const ret = live[0];
+      .sort((a, b) => byTimeThenId(a.createdAt, b.createdAt, a, b));
+    const ret = live[live.length - 1];   // الأحدث بـ(createdAt, id) — `createdAt` لوحده بيتعادل على Returnين في نفس الثانية
     if (!ret) return { items: [], cycleKey: null, itemsSource: 'none' };
     for (const n of (ret.returnLineItems?.nodes || []))
       addItem(map, n.fulfillmentLineItem?.lineItem, n.quantity);
@@ -1638,6 +1722,8 @@ async function handleReceiveOrder(env, request) {
   const v = evaluate(order);
   if (v.level === 'blocked' || v.level === 'already') {
     // الحالة اتغيّرت بين السكانة والإكمال — مفيش كتابة، والواجهة بتعيد السكان.
+    // 🔴 v1.14.0: `already` ← شيل أي تاج مكتب زيادة (نفس مبرّر `scan`).
+    if (v.level === 'already') await removeOfficeTag(env, token, order.orderGid, v.machine);
     return conflict409(request, { ok: false, result: v.level === 'already' ? 'already' : 'rejected', code: v.code,
       message: v.message, order });
   }

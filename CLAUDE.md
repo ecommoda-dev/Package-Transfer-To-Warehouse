@@ -2,13 +2,13 @@
 
 # مرتجعات + لواغي المكتب — Package Transfer To Warehouse (`Package-Transfer-To-Warehouse`)
 
-![version](https://img.shields.io/badge/worker-v1.13.0-blue)
+![version](https://img.shields.io/badge/worker-v1.14.0-blue)
 
 **بتعمل إيه:** بتسجّل رجوع الطرد **للمخزن**. الموظف بيسكن باركود الأوردر
 المرتجع أو الملغي، والأداة بتكتب `custom.package_whereabouts_s1` (أو `_s2`
 لدورة الاستبدال/الاسترجاع) بقيمة **`Warehouse`**.
 **مين بيستخدمها:** المخزن
-**الإصدار:** `1.13.0` (`WORKER_VERSION` في `index.js`)
+**الإصدار:** `1.14.0` (`WORKER_VERSION` في `index.js`)
 
 > 🔴 **الريبو ده Worker وبس — مفيش واجهة هنا ومفيش نسخة مستقلة** (نفس قرار
 > `Package-Transfer-To-Office` بالحرف). الواجهة الوحيدة هي
@@ -21,6 +21,24 @@
 > المسجّلة في `ecommoda-order-lifecycle` → `references/package-whereabouts.md`
 > §5، واللي `Package-Transfer-To-Office/CLAUDE.md` سابها بند مفتوح صريح:
 > «الطرد اللي عهدته `Office` والأوردر ملغي/مرتجع → سكان يرجّعه `Warehouse`».
+
+## 🔁 v1.14.0 — مطابقة `ecommoda-order-lifecycle` v1.15.0 (طلب أحمد 03-12-2026)
+
+> 🔴 **Promote مطلوب.** الواجهة بتتدهور بأمان على `1.13.0` (`warehouse.min` ما اترفعش عن قصد — Standards #29): النوع بيفضل بالطريقة القديمة لحد الـ Promote.
+
+| # | التغيير | القاعدة |
+|---|---|---|
+| ① | **`Client` قيمة معروفة على `_s1` بس** (`isKnownWhereabouts`) — أوردر مسلَّم ثم مرتجع كان بيطلع «قيمة غير معروفة» إنذار كاذب. `_s2` لسه ٣ قيم | Rule 17 |
+| ② | **نوع دورة S2 من `order.agreements`** (`readCycleTypes` — نسخة non-throwing من v1.11.1) بدل `exchangeLineItems`. `NO_AGREEMENT`/دفتر مقصوص/`returns` مقصوصة = `s2Cycle: null` («استبدال/استرجاع» غير معروف — **مش** «استرجاع» تخمين). `s2CycleFlags` (`TYPE_CONFLICT` · `EDITED_AFTER_RETURN` · `EDIT_AFTER_CLOSE` · `NO_AGREEMENT` · `AGREEMENTS_TRUNCATED`) بتتعلّم ومابتتحرّكش. الدفعة **٨** (`S2_CYCLE_CHUNK`: ١٠ = تكلفة 1022 > 1000) | Rule 8 · §2-D · Rule 13 |
+| ③ | `fetchOrderItems` (S2): فحص `returns.pageInfo.hasNextPage` (fail-closed ← `itemsSource:'truncated'` ← تأكيد يدوي) والفرز بـ`(createdAt, id)` وأحدث دورة = الأخيرة | §2.4 · Rule 15 |
+| ④ | **مسار `already` بيشيل أي تاج مكتب زيادة** (`scan` و`receive_order`) — idempotent وآمن. النتيجة تفضل `already`، والأثر `extra.officeTag` | Rule 17 · §8.1 |
+| ⑤ | **شيل التاج بيحاول مرتين** (`TAG_ATTEMPTS = 2`) و`extra.officeTag.attempts` | §8.1 |
+| ⑥ | كود الحجب بالزون: `zone_missing` (فاضي/BLANK) · `zone_unknown` (خارج القايمة) · `zone` — تشخيصي بس، الحجب زي ما هو. ⛔ مفيش استنتاج زون من العنوان | Rule 13 · Rule 16 |
+
+- ⚠️ **تغيير ضمني:** «استرجاع» في عمود «نوع الأوردر» بقى مؤكَّد من الدفتر؛ الدورة اللي لسه ما اتعالجتش (`REQUESTED`) بتبان «استبدال/استرجاع».
+- ⚠️ `order_items` (قراءة بحتة) **ما اتغيّرش** في مسار `already` — مفيش شيل تاج من قراءة.
+- ✅ صفر قيمة `type` جديدة — `check-log-values.mjs` ✅. `readCycleTypes` اتجرّبت على ٤ حالات (استبدال · مرتجع+Edit ⇒ EXCHANGE+`TYPE_CONFLICT` · بلا دفتر ⇒ `NO_AGREEMENT` · مقصوص). ⚠️ **ما اتجرّبش على شوبيفاي الحقيقي** — `agreements` بـ`sales(first:50)` تكلفتها مقيسة في المهارة بس (≈129 للأوردر).
+- 🟡 **مفتوح:** `Pending Edit` خارج تاب «أوردرات معدّلة» (المهارة بتجيز `Ready → Pending Edit`) — قرار منفصل.
 
 ## 🏷️ v1.13.0 — الطابور بتاج المكتب `in_OFFICE_S1` / `in_OFFICE_S2` (طلب أحمد 03-12-2026)
 
@@ -758,7 +776,7 @@ const STEP2_MAX_IDS   = 3000;  // حارس دفاعي على عدد المرشّ
 |---|---|
 | ecommoda-worker-builder | **v3.10.0** |
 | ecommoda-constants | **v3.1.0** |
-| ecommoda-order-lifecycle | **v1.8.0** |
+| ecommoda-order-lifecycle | **v1.15.0** (مطابقة 03-12-2026) |
 | shopify-graphql-helper | **v2.3.0** |
 | ecommoda-html-builder | **v6.6.0** |
 
