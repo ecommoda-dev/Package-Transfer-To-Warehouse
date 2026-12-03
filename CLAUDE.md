@@ -2,13 +2,13 @@
 
 # مرتجعات + لواغي المكتب — Package Transfer To Warehouse (`Package-Transfer-To-Warehouse`)
 
-![version](https://img.shields.io/badge/worker-v1.12.0-blue)
+![version](https://img.shields.io/badge/worker-v1.13.0-blue)
 
 **بتعمل إيه:** بتسجّل رجوع الطرد **للمخزن**. الموظف بيسكن باركود الأوردر
 المرتجع أو الملغي، والأداة بتكتب `custom.package_whereabouts_s1` (أو `_s2`
 لدورة الاستبدال/الاسترجاع) بقيمة **`Warehouse`**.
 **مين بيستخدمها:** المخزن
-**الإصدار:** `1.12.0` (`WORKER_VERSION` في `index.js`)
+**الإصدار:** `1.13.0` (`WORKER_VERSION` في `index.js`)
 
 > 🔴 **الريبو ده Worker وبس — مفيش واجهة هنا ومفيش نسخة مستقلة** (نفس قرار
 > `Package-Transfer-To-Office` بالحرف). الواجهة الوحيدة هي
@@ -21,6 +21,61 @@
 > المسجّلة في `ecommoda-order-lifecycle` → `references/package-whereabouts.md`
 > §5، واللي `Package-Transfer-To-Office/CLAUDE.md` سابها بند مفتوح صريح:
 > «الطرد اللي عهدته `Office` والأوردر ملغي/مرتجع → سكان يرجّعه `Warehouse`».
+
+## 🏷️ v1.13.0 — الطابور بتاج المكتب `in_OFFICE_S1` / `in_OFFICE_S2` (طلب أحمد 03-12-2026)
+
+> 🔴 **Promote مطلوب (حاجز)** — والهب `warehouse.min` → `1.13.0` (v1.88.0). ⛔ **ترتيب النشر:** أداة المكتب (بتضيف التاج) ← **Backfill** (أحمد) ← Promote لده — وإلا الطابور بيفتح **فاضي بلا أي خطأ** (`?action=diag` فيه «تاجات المكتب على شوبيفاي»؛ صفر = الـ Backfill ما اتعملش).
+
+**السبب:** `package_whereabouts_s1/_s2` مش Admin filterable (٥ تعريفات للأوردرات، ومفيش خبر بزيادتها)، فالطابور كان بيمسح `Returned`/`Cancelled` كله (~١٨٬٥٠٠ أوردر · أطول سلسلة ٤٩ صفحة ورا بعض) عشان يطلّع ~٥٠. **تاجات الأوردر قابلة للفلترة بلا حد.**
+
+**القاعدة:** `in_OFFICE_S1` ⟺ `package_whereabouts_s1 = Office` · `in_OFFICE_S2` ⟺ `package_whereabouts_s2 = Office` (`OFFICE_TAG` في `§CONSTANTS`، بالحرف). **أي أداة بتكتب العهدة مسؤولة عن التاج في نفس العملية:** أداة المكتب بتضيفه، **الأداة دي بتشيله**، وأداة التسليم (اللي بتشيل `Office` بعد التسليم) بتشيله، وأي أداة جاية (التغليف لما يبدأ يكتب `Warehouse`) لازم تلتزم. **التاج مسرّع للبحث بس — الميتافيلد هو الحقيقة.**
+
+| | قبل (`1.12.0`) | بعد (`1.13.0`) |
+|---|---|---|
+| المرتجعات | ٣ استعلامات بالحالة + أرضية `created_at` ٢٥٠ يوم ← تمريرة `nodes(ids:)` | **استعلام واحد** بالتاج + `-courier:'Bosta'` بكل الحقول (صفحة ٥٠ · حارس ٢٠ صفحة) |
+| المعدّلة (`get_ready_edited`) | ٣ استعلامات بالحالة ← تمريرة `nodes(ids:)` | **استعلام واحد** بالتاج (من غير مندوب — مشترك لتابَين) |
+| النافذة المتحرّكة | `ROLLING_WINDOW_DAYS = 250` | **اتشالت** — `ordersSince: null` في الرد |
+| فلتر العهدة `Office` | في `mergeStep1` (إجباري، بيقلّل البيانات) | **احتياطي أمان** (`splitReturnedQueue`/`splitEditedQueue`) + `mismatches` |
+| `writeWhereabouts` | بتكتب `Warehouse` | بتكتب `Warehouse` **ثم** `removeOfficeTag` (في `scan` والـ`receive_order`) |
+
+```
+المرتجعات : ((tag:in_OFFICE_S1 AND (manual_status:'Returned' OR manual_status:'Cancelled'))
+              OR (tag:in_OFFICE_S2 AND status_2_r_e:'Returned')) AND -courier:'Bosta'
+المعدّلة   : (tag:in_OFFICE_S1 AND (manual_status:'Confirmed' OR manual_status:'Confirmed + Edit'))
+              OR (tag:in_OFFICE_S2 AND status_2_r_e:'Confirmed + EXCHANGE')
+```
+
+- ⚠️ **`-courier:'Bosta'` بيشمل الأوردرات اللي مالهاش مندوب** (مقيس حيًا). **والزون مش في الاستعلام** — `ecoWarehouseGate` هي المصدر الوحيد للزون. **ومندوب المعدّلة مش في الاستعلام** (التاب التاني مندوبه بوسطة).
+- ⛔ **`status:cancelled` مش داخل الطابور** (قرار أحمد) — الأوردر الملغي على شوبيفاي من غير `manual_status` بيتسكن عادي.
+- **فلتر الأمان:** الماكينة بنفس أولوية البوابة (S1 لو الحالة مؤهلة أو `cancelledAt`، وإلا S2)، والعهدة عليها لازم `Office`. أوردر **تاج ماكينته موجود والعهدة غير `Office`** ← بيتشال ويرجع في **`mismatches`** (`{ orderId, orderName, machine, tag, whereabouts, reason, message }`). ⚠️ اعتماده على **`tags` من النود نفسه** (طازة) مش على اللي اتلقطه فهرس البحث (بيتأخر ثواني) — فمفيش إنذار كاذب لحظة الشيل. لو تاج الماكينة **مش** موجود (جه من تاج الماكينة التانية) بيتسيب بصمت (نفس سلوك `mergeStep1` القديم).
+- **`queryCost`** بقى `{ calls, pageSize, requestedTotal, actualTotal, detail, candidates, mismatches }` — `requestedTotal` مهم: شوبيفاي بتحجز المطلوب مقدّمًا من الرصيد المشترك؛ لو عالي نزّل `QUEUE_PAGE_SIZE` لـ٢٥. للقياس بس — الواجهة مش معتمدة عليه.
+- استعلام نوع دورة S2 فاضل منفصل (`read_returns`) — فشله `s2Cycle: null` مش فشل الطابور.
+
+### `removeOfficeTag` — شيل التاج بعد نجاح الكتابة
+
+- `tagsRemove(id: ID!, tags: [String!]!)` على GID الأوردر (محتاج `write_orders` — موجودة). شيل تاج مش موجود **مابيرميش**.
+- 🔴 **الترتيب:** `metafieldsSet` (`Warehouse`) **الأول**، والتاج **بعده** — عكسه (شيل ثم فشل الكتابة) = عهدة `Office` والتاج ناقص = الطرد يختفي بصمت.
+- **بتشيل تاج الماكينة دي بس** — لو الأوردر عليه التاجين، تاج الماكينة التانية بيفضل.
+- 🔴 **مابترميش أبدًا:** العهدة اتكتبت فعلًا، فالفشل = **`warning` ظاهر** (`untagWarning`) + `extra.officeTag = { tag, removed:false, error }` في D1 — **مش `error`**. والنجاح `extra.officeTag = { tag, removed:true }`.
+- ⛔ **مفيش شيل على `already`** (مفيش كتابة — الأوردر أصلًا `Warehouse`) ولا على فشل الكتابة (التاج يفضل — الطرد لسه في المكتب فعلاً).
+- ✅ **صفر قيمة `type` جديدة** (`update`/`rejected`) — `log-values.json` ما اتغيّرش و`check-log-values.mjs` ✅.
+
+### `?action=check_office_tags` — فحص التطابق (GET · قراءة بحتة)
+
+- بيمسح **بالحالة** (الطريقة القديمة · صفحة ٢٥٠ · حارس ١٠٠ صفحة): ٦ سلاسل (`Returned`/`Cancelled`/S2 `Returned` + `Confirmed`/`Confirmed + Edit`/S2 `Confirmed + EXCHANGE`) + **سلسلتين بالتاج** (`tag:in_OFFICE_S1`/`S2`) — **كلهم مع بعض**.
+- **`missingTag`** 🔴 عهدة `Office` على الماكينة والتاج **ناقص** (الطرد مختفي من الطابور — الاتجاه الخطير اللي الاستعلام بالتاج مايقدرش يلقطه) · **`staleTag`** 🟡 تاج موجود والعهدة مش `Office`. `summary` فيه العدّادات + `taggedS1/S2` + `ordersScanned`.
+- `since=YYYY-MM-DD` اختياري (regex) بيضيّق سلاسل الحالة؛ الافتراضي بلا أرضية (الفحص لازم يشوف كل حاجة). `truncated`/`listTruncated` بيتعلنوا.
+- ⚠️ **تقيل عن قصد** (٨ سلاسل مع بعض على التوكن المشترك) — ضغطة يدوية من تاب «🏷️ فحص التاج» في الهب، **مش** تلقائي. لو ظهر `THROTTLED` أعد المحاولة. صفر كتابة وصفر صف D1.
+
+### `?action=diag` — بندين جداد
+
+«استعلام الطابور (تاج المكتب)» (معلومة) و«تاجات المكتب على شوبيفاي» (`ordersCount` للتاجين — **صفر = الـ Backfill ما اتعملش**). بند «أرضية تاريخ الأوردر» اتشال.
+
+### ✅ الاختبار
+
+harness وهمي (شوبيفاي + D1 مزيّفين): **٦٧ بند** — الاستعلامين بالنص · الاقتطاع (٢٠ صفحة) · `mismatches` (Warehouse/فاضي/تاج بحروف صغيرة/تكرار/ماكينة S2 بأولوية S1) · المعدّلة (قيمة حرفية، ملغي، تغليف S2) · الفحص (٥ ناقص / ٣ زيادة · قراءة بحتة · `since` خبيث بيتتجاهل) · الشيل في `scan` (التلات modes) و`receive_order` · فشل الشيل = warning و`throw` = warning · فشل الكتابة = مفيش شيل · `already` بلا كتابة · `diag`. ⚠️ **ما اتجرّبش على شوبيفاي الحقيقي** — الاستعلامين اتجرّبوا قراءة بس (صياغة + دلالة بتاجات موجودة)، والتاجين لسه مفيش عليهم أوردرات لحد الـ Backfill.
+
+> ⛔ **الأقسام التاريخية تحت (النافذة ٢٥٠ يوم · سقف الاستعلام · §QUEUE تمريرتين · «ليه الفلترة في الواجهة») بتوصف الوضع قبل `1.13.0`** — الاستعلام بالتاج بيحلّ محلها. مرجع التجربة: `docs/query-cost-experiment.md` بريبو الهب (تاريخي).
 
 ## 🔴 v1.12.0 — ملاحظة على صف نجاح `scan` في التابين الجداد (طلب أحمد 09-11-2026)
 
@@ -273,7 +328,9 @@ function computeOrdersSince() {
 | `get_config` | GET | `WORKER_VERSION` — الواجهة بتقارنه بـ`min` |
 | `diag` | GET | فحص ذاتي بلا كتابة — **مصفوفة `[{ ok, label, detail, hint }]`** |
 | `get_employees` | GET | فلتر الموظف في تاب السجل |
-| `get_ready_to_warehouse` | GET | المرتجع/الملغي من `2026-04-01` فأحدث بحقوله الخام |
+| `get_ready_to_warehouse` | GET | (1.13.0) المرتجع/الملغي اللي عليه تاج المكتب بحقوله الكاملة + `mismatches` — استعلام واحد بالتاج |
+| `get_ready_edited` | GET | (1.13.0) المعدّل اللي عليه تاج المكتب (مشترك لتابين) + `mismatches` |
+| `check_office_tags` | GET | (1.13.0) فحص تطابق التاج بالعهدة — قراءة بحتة، ضغطة يدوية، تقيل |
 | **`scan`** | **POST** | قراءة الأوردر حيًّا + الحكم + `metafieldsSet` + صف D1 — ⚠️ **الصفحة مابقتش بتناديه من v1.5.0** (فاضل لأي تاب على نسخة قديمة) |
 | **`order_items`** | **POST** | (v1.5.0) نفس الحكم + **قطع الطرد** — قراءة بحتة. الرفض/«خلاص متعمل» بيتسجّلوا صف `rejected` زي `scan` |
 | **`receive_order`** | **POST** | (v1.5.0) إعادة قراءة طازة + تحقق القطع → `metafieldsSet` (`Warehouse`) + سطور الدفتر + صف `update` |
@@ -714,7 +771,9 @@ const STEP2_MAX_IDS   = 3000;  // حارس دفاعي على عدد المرشّ
 
 ---
 
-آخر تحديث: 08-11-2026 — `1.11.2` (صيغة «تسليم جزئي») ثم `1.11.1` (صيغة «استلام جزئي» + backfill ٤٢ صف) ثم `1.11.0` (`receive_item` بيسيب صف في «سجل العمليات») ثم 22-10-2026 — `1.7.0` (`s2Cycle` في الطابور: استبدال/استرجاع/غير معروف من `returns[]` في استعلام منفصل) ثم `1.6.0` (الاسترجاع الخالص: شرط التغليف على `s1_packing_date_time` للماكينتين · عمود `address` بدل `customer`/`createdAt` في الطابور) ثم `1.5.0` (الاستلام قطعة قطعة: `order_items` ·
+آخر تحديث: 03-12-2026 — `1.13.0` (🏷️ الطابور بتاج المكتب `in_OFFICE_S1/S2` · `removeOfficeTag` · `mismatches` · `check_office_tags` · النافذة المتحرّكة والتمريرتين اتشالوا — Promote حاجز · ترتيب النشر: أداة المكتب ← Backfill ← Promote)
+
+08-11-2026 — `1.11.2` (صيغة «تسليم جزئي») ثم `1.11.1` (صيغة «استلام جزئي» + backfill ٤٢ صف) ثم `1.11.0` (`receive_item` بيسيب صف في «سجل العمليات») ثم 22-10-2026 — `1.7.0` (`s2Cycle` في الطابور: استبدال/استرجاع/غير معروف من `returns[]` في استعلام منفصل) ثم `1.6.0` (الاسترجاع الخالص: شرط التغليف على `s1_packing_date_time` للماكينتين · عمود `address` بدل `customer`/`createdAt` في الطابور) ثم `1.5.0` (الاستلام قطعة قطعة: `order_items` ·
 `receive_order` · `get_return_items` · `receive_item` + دفتر D1
 `warehouse_return_items`. `scan` والطابور ما اتلمسوش)
 
