@@ -6,6 +6,19 @@
 // skills: worker-builder v3.10.0 · constants v3.1.0 · order-lifecycle v1.8.0
 //         · shopify-graphql-helper v1.1.0 · html-builder v6.6.0 — 22-10-2026
 //
+// 🔴 **v1.13.0 (03-12-2026 · طلب أحمد) — الطابور بقى بالتاج: `in_OFFICE_S1` / `in_OFFICE_S2`:**
+//    الاستعلام القديم كان بيمسح ~١٨٬٥٠٠ أوردر (آخر ٢٥٠ يوم · أطول سلسلة ٤٩ صفحة ورا بعض) عشان يطلّع ~٥٠ —
+//    لأن `package_whereabouts` مش Admin filterable (٥ سلوتات للأوردرات ومشغولة). دلوقتي كل طرد عهدته `Office`
+//    عليه تاج على ماكينته، والطابور استعلام **واحد** بالتاج وبكل الحقول (`get_ready_to_warehouse` و`get_ready_edited`).
+//    · المرتجعات بتستبعد المندوب بوسطة في الاستعلام نفسه (`-courier:'Bosta'`)؛ الزون لسه في `ecoWarehouseGate`.
+//    · فلتر الأمان: العهدة لازم `Office` فعلاً، واللي عليه التاج والعهدة غير كده بيرجع في `mismatches` (الواجهة بتنبّه).
+//    · النافذة المتحرّكة (٢٥٠ يوم) والتمريرتين (`STEP1`/`STEP2`) اتشالوا. `ordersSince` بقى `null`.
+//    · `writeWhereabouts` الجديدة بتشيل تاج الماكينة بعد ما `Warehouse` تنجح (`removeOfficeTag`) — في `scan`
+//      (التلات modes) و`receive_order`. فشل الشيل = `warning` ظاهر + `extra.officeTag` في D1.
+//    · endpoint جديد `?action=check_office_tags` (قراءة بحتة) — فحص تطابق التاج بالعهدة بالطريقة القديمة.
+//    ⚠️ **ترتيب النشر:** أداة المكتب (بتضيف التاج) + الـ Backfill **قبل** الـ Promote لده — وإلا الطابور بيفتح فاضي.
+//    🔴 ورفع `warehouse.min` في الهب → `1.13.0`.
+//
 // 🔴 **v1.12.0 (09-11-2026 · طلب أحمد) — ملاحظة على صف نجاح `scan` في تابَي «أوردرات معدّلة» و«تحويل بوسطة»:**
 //    `edited` → «تعديل الأوردر قبل الشحن - يجب إعادة التغليف» · `edited_bosta` → «تم التحويل لبوسطة» (`MODE_NOTE`).
 //    بتتحط قبل التحذيرات (لو فيه) بفاصل « · ». المرتجعات من غير ملاحظة. لوج بس: صفر تغيير في الرد أو الكتابة.
@@ -65,7 +78,7 @@
 //    — صفر قيمة `type` جديدة، فـRule 7 مالهاش نطاق جديد هنا.
 const TOOL_NAME      = 'metafields_change';
 const SOURCE_TOOL    = 'package_transfer_to_warehouse';
-const WORKER_VERSION = '1.12.0';
+const WORKER_VERSION = '1.13.0';
 
 // ══════════════════════════════════════════════════════════════
 // §CONSTANTS
@@ -150,108 +163,41 @@ const WA_TARGET   = WA_VALUES.WAREHOUSE;
 const ZONE_IN_SCOPE = new Set(['Cairo+Giza', 'Show_Room']);
 const COURIER_BOSTA = 'Bosta';
 
+// ─── §CONSTANTS::office-tag — تاج المكتب (v1.13.0 · قرار أحمد 03-12-2026) ───
+// 🔴 **الفكرة:** `package_whereabouts_s1`/`_s2` مش Admin filterable (٥ سلوتات بس للأوردرات، ومشغولة)،
+//    فالطابور كان بيمسح تاريخ `Returned`/`Cancelled` كله (~١٨٬٥٠٠ أوردر · ٤٩ صفحة ورا بعض) عشان يطلّع
+//    ~٥٠. **تاجات الأوردر قابلة للفلترة من غير أي حد** — فكل طرد عهدته `Office` بيتعلّم بتاج على الماكينة
+//    بتاعته، والاستعلام بيدوّر بالتاج.
+//      `in_OFFICE_S1` ⟺ `package_whereabouts_s1 = Office`
+//      `in_OFFICE_S2` ⟺ `package_whereabouts_s2 = Office`
+// 🔴 **القاعدة الملزمة لأي أداة بتكتب العهدة:** التاج بيتضاف مع `Office` وبيتشال مع أي قيمة تانية، **في نفس
+//    العملية**. أداة المكتب بتضيفه، والأداة دي بتشيله (`removeOfficeTag` تحت — بعد ما `Warehouse` تنجح)،
+//    وأي أداة هتكتب العهدة بعدين (التغليف · التسليم) لازم تلتزم بنفس الكلام.
+// 🔴 **التاج مسرّع للبحث بس — الميتافيلد هو الحقيقة.** الفلتر الاحتياطي في `splitReturnedQueue`/
+//    `splitEditedQueue` بيتأكد إن العهدة على الماكينة الصح = `Office`، وأي اختلاف بيرجع في `mismatches`
+//    والواجهة بتنبّه بيه. ⚠️ **الاتجاه الخطير:** عهدة `Office` والتاج **ناقص** = الطرد يختفي من الطابور في
+//    صمت — الاستعلام نفسه مايقدرش يلقطه (بيدوّر بالتاج)، فالفحص الوحيد هو `?action=check_office_tags`
+//    (بيمسح بالحالة القديمة بضغطة يدوية من تاب «فحص التاج» في الواجهة).
+// ⚠️ بحث التاج مش حساس لحالة الحروف، بس الكتابة بتفضل ثابتة بالحرف: `in_OFFICE_S1` · `in_OFFICE_S2`.
+const OFFICE_TAG = { s1: 'in_OFFICE_S1', s2: 'in_OFFICE_S2' };
+
 // ─── §CONSTANTS::caps — سلسلة السقوف التلاتة (worker-builder ⑪) ───
 // ① الواجهة    CHUNK                = —    ← مفيش دفعة: السكان **فوري**، أوردر لكل نداء
 // ② الـ Worker  MAX_BATCH            = —    ← مفيش endpoint بياخد مصفوفة
-// ③ شوبيفاي     STEP1_PAGE_SIZE=250 · STEP2_CHUNK=50   ← تمريرتين مش واحدة من v1.3.0 — تحت §QUEUE
+// ③ شوبيفاي     QUEUE_PAGE_SIZE=50 · S2_CYCLE_CHUNK=50 · CHECK_PAGE_SIZE=250
 //
-// 🔴 **v1.2.0 كانت صفحة واحدة بـ٥٠ صف × ١١ ميتافيلد — وده اللي أنتج `THROTTLED`
-//    فعليًا على المتجر الحقيقي** (سكرين شوت حي على الشاشة الرئيسية — راجع
-//    `docs/query-cost-experiment.md` بريبو `Warehouse-Operations-Center`).
-//    ٢٠ صفحة = ١٬٠٠٠ أوردر لكل استعلام (قرار أحمد 19-09-2026 — كان ٦ منسوخ غلط
-//    من أداة المكتب: هناك المصدر `Ready` عابر فعدده عشرات؛ هنا `Returned`/
-//    `Cancelled` بيتراكموا). المشكلة الحقيقية مكنتش رقم الصفحة — كانت إن
-//    الـ ٢٠ صفحة دي بتجيب **كل** الحقول التقيلة (زون · مندوب · وقتَي تغليف ·
-//    عهدتَي طرد) لكل أوردر **مطابق للحالة بس**، بينما شرط العهدة (`Office`)
-//    بيستبعد الأغلبية **بعد** الجلب — التكلفة كانت بتتدفع كاملة على أوردرات
-//    هتترمى في الآخر.
-//
-// 🔴 **من v1.3.0: تمريرتين بدل واحدة — تجربة، التفاصيل والقرارات المفتوحة في
-//    `docs/query-cost-experiment.md`.**
-//    ① تمريرة رخيصة (`STEP1_FIELDS` تحت — ٦ حقول بس) على نفس التلات استعلامات
-//       القديمة، بسقف صفحة أعلى (`٢٥٠`) لأنها أرخص بمراحل من نفس عيلة استعلام
-//       `print.html`/`pack.html`.
-//    ② فلترة العهدة (`Office`) بتحصل **هنا في الـ Worker** على نتيجة التمريرة
-//       الأولى، بنفس أولوية الماكينة اللي `wocWarehouseGate` بتطبّقها بالحرف
-//       (`mergeStep1` تحت) — مش فلتر `query` (لسه مستحيل، القيد ما اتلغاش).
-//    ③ تمريرة تانية `nodes(ids:)` بكامل `ORDER_FIELDS` **للمرشّحين بس** (اللي
-//       عدّوا فلتر العهدة)، على دفعات `STEP2_CHUNK`.
-// ⚠️ **الكسب مش لأن `nodes(ids:)` أرخص من `orders(query:)` لكل عنصر — التكلفة
-//    لكل حقل تقريبًا نفسها.** الكسب إن الحقول التقيلة بتتجاب لعدد أوردرات
-//    **أقل** (المرشّحين بس)، مش لكل أوردر مطابق لحالة S1/S2.
-// ⛔ **وده مش حل لمشكلة إن `package_whereabouts` مش Admin filterable — القيد
-//    نفسه لسه موجود** وبيتجاهل في صمت لو اتحط في `query` مباشرة. التمريرتين
-//    دول تخفيف لتكلفة القيد، مش إلغاء له.
-// ⛔ **تفعيل Admin Filtering على الميتافيلد نفسه — مقفول نهائيًا (قرار أحمد
-//    19-09-2026).** الخمس سلوتات المتاحة على مستوى المتجر مشغولة بالفعل.
-//    البند ده **متقفل ومش موضوع للنقاش تاني** — التمريرتين هما المسار
-//    الوحيد المتاح.
-const STEP1_PAGE_SIZE = 250;   // تمريرة ١ — ٦ حقول بس، نفس رتبة تكلفة print.html/pack.html
-// 🔴 **`STEP1_MAX_PAGES` — تاريخ الترفيعات:**
-//    `٤` → `٢٠` (v1.3.1، 19-09-2026): أول نشر لـ`1.3.0` رجّع `truncated: true`
-//    فعليًا — `step1Calls: 11` بتكلفة `354` نقطة بس (~٣٢/نداء)، فالسقف اترفع
-//    لنفس رقم `QUEUE_MAX_PAGES` القديم (كان مُختبَر آمن على استعلام أتقل).
-//    `٢٠` → `٤٠` (v1.3.2، 19-09-2026): القياس التاني بعد الرفع الأول قال
-//    `s1Cancelled` **لسه بتتقصّ حتى عند ٢٠ صفحة** (٥٬٠٠٠ صف) — يعني عدد
-//    `Cancelled` من الأرضية الثابتة اللي كانت وقتها أكتر من ٥٬٠٠٠.
-//    `٤٠` → `١٠٠` (v1.4.0، 19-09-2026 · قرار أحمد §٩): جزء من رزمة §٩ **مع**
-//    رجوع النافذة الزمنية المتحرّكة (`ROLLING_WINDOW_DAYS` تحت) بدل الأرضية
-//    الثابتة — القرار المُعلن صراحة: خيار أ (رفع الصفحات) وخيار ب (نافذة
-//    متحركة) **مع بعض**، مش فهرس D1 (خيار ج، التوصية الأساسية في
-//    `docs/query-cost-experiment.md` §٩) — ج مؤجّل لمرحلة تانية لو المشكلة
-//    رجعت. الرفع لـ١٠٠ صفحة مساحة أمان إضافية فوق النافذة المتحركة نفسها،
-//    مش بديل عنها — النافذة هي اللي بتمنع النمو التراكمي، والرفع هنا حارس
-//    زيادة.
-// ⚠️ **`queryCost.step1Detail`** بيقول لكل استعلام من التلاتة كام صفحة
-//    استخدم واتقصّ ولا لأ — لو `truncated: true` ظهرت رغم ده، الرقم ده هو
-//    اللي هيقول أنهي استعلام بالظبط لسه محتاج سقف أعلى.
-const STEP1_MAX_PAGES = 100;   // حارس حلقة — ٢٥٠×١٠٠ = ٢٥٬٠٠٠ لكل استعلام
-const STEP2_CHUNK     = 50;    // تمريرة ٢ — نفس `ORDER_FIELDS` الكامل، نفس الرقم المقاس آمن في v1.2.0
-const STEP2_MAX_IDS   = 3000;  // حارس دفاعي — لو المرشّحين (بعد فلتر العهدة) زادوا عن كده، نقتطع
-                                // ونعلن truncated بدل ما الـ Worker يعلّق في عشرات نداءات nodes(ids:)
-
-// 🔴 **أرضية تاريخ الأوردر — رجعت نافذة متحرّكة (v1.4.0 · قرار أحمد
-//    19-09-2026 · §٩ في `docs/query-cost-experiment.md`)، وده تراجع صريح عن
-//    قرار v1.29.0 (الأرضية الثابتة `2026-04-01`).**
-//
-//    🔴 **القرار اتاخد وهو عارف الثمن بالظبط:** v1.29.0 شالت النافذة
-//    المتحرّكة (كانت ٣٠ يوم على `updated_at`) وحطّت أرضية ثابتة، والسبب
-//    المكتوب وقتها كان: «النافذة المتحرّكة بتخفي الطرد الراجع من شهرين
-//    بالظبط لما يبقى منسي فعلاً — وهو الطرد اللي أداة المرتجعات (شبكة
-//    الأمان) اتعملت عشانه». الثمن ده **لسه صحيح** ومتكرر هنا — قرار أحمد
-//    الصريح إنه مقبول مقابل استقرار التكلفة (§٩: رفع `STEP1_MAX_PAGES` لوحده
-//    مش استراتيجية مستدامة لأن `Cancelled`/`Returned` بتتراكم مع عمر المتجر
-//    من غير سقف طبيعي، والنافذة المتحرّكة بتخلي عدد الأوردرات المطابقة
-//    **تقريبًا ثابت** بمرور الوقت).
-//
-//    ⚠️ **شبكة الأمان المطلوبة — بند مفتوح لازم يتنفّذ، مش رفاهية.**
-//    `docs/query-cost-experiment.md` §٩ صريحة: خيار النافذة المتحرّكة «ممنوع
-//    يتنفّذ من غير شبكة أمان مصاحبة» — تقرير دوري (يدوي كخطوة أولى) بيراجع
-//    الأوردرات الأقدم من النافذة مرة كل شهر، لحد ما فهرس D1 (خيار ج، التوصية
-//    الأساسية) يتنفّذ لو المشكلة رجعت. راجع «مسائل مفتوحة» تحت.
-//
-//    ⚠️ **والفرق عن ٣٠ يوم القديمة:** ٢٥٠ يوم (~٨ شهور) بدل ٣٠ — طرد منسي
-//    لمدة ٨ شهور حالة أندر بكتير من طرد منسي لمدة شهر، فمساحة الأمان أكبر
-//    بمراحل حتى مع رجوع مبدأ النافذة.
-//
-// 🔴 **`ROLLING_WINDOW_DAYS` بيتحسب لحظيًا في كل نداء** — مش ثابت وقت
-//    الـ cold start. الـ isolate ممكن يعيش ساعات، والنافذة لازم تفضل
-//    «آخر ٢٥٠ يوم من دلوقتي» مش «آخر ٢٥٠ يوم من أول تشغيل».
-// ⚠️ **`created_at` مش `updated_at`** — تاريخ **الأوردر** هو اللي الموظف
-//    بيقراه في الجدول؛ و`updated_at` بيتحرّك مع أي تعديل (حتى كتابة
-//    الميتافيلد بتاعتنا)، فكان بيدّي نافذة **بتتزحلق تحت الطرد نفسه**. نفس
-//    القاعدة اللي منعت الرجوع لـ`updated_at` في v1.29.0 **ما اتغيّرتش**.
-// ⚠️ **والصيغة `YYYY-MM-DD` بتتقرا UTC عند شوبيفاي** — الحساب هنا بـUTC
-//    (`Date.now()` مباشرة، بلا تحويل توقيت القاهرة)، لأن فرق يوم على نافذة
-//    ٢٥٠ يوم أثره العملي صفر تقريبًا (٠.٤٪ من النافذة).
-// 🔴 **وهي أرضية عرض — مش شرط أهلية.** الأوردر الأقدم منها **بيتسكن عادي**
-//    والـ Worker بيكتب عليه؛ هو مش في القايمة وبس. ⛔ ممنوع تتحط في
-//    `evaluate`.
-const ROLLING_WINDOW_DAYS = 250;   // قرار أحمد 19-09-2026 (§٩) — ثابت مسمّى، يتوثّق في المهارة
-function computeOrdersSince() {
-  const ms = Date.now() - ROLLING_WINDOW_DAYS * 24 * 60 * 60 * 1000;
-  return new Date(ms).toISOString().slice(0, 10);   // YYYY-MM-DD — UTC
-}
+// 🔴 **v1.13.0: الطابور استعلام واحد بالتاج بكل الحقول** (التمريرتين `STEP1`/`STEP2` اتشالوا — كانوا موجودين
+//    عشان التمريرة الأولى بتمسح آلاف بحقول قليلة؛ مع التاج النتيجة نفسها عشرات فالتمريرة الأولى بقت
+//    رحلة شبكة زيادة من غير ما تقلّل حاجة). والنافذة المتحرّكة (٢٥٠ يوم) اتشالت: النتيجة محصورة في الطرود
+//    اللي في المكتب فمش بتكبر مع عمر المتجر — وده بيقفل بند «الطرد المنسي أكتر من ٢٥٠ يوم» من غير تقرير دوري.
+// ⚠️ التكلفة لكل أوردر زي ما كانت (نفس `ORDER_FIELDS` على صفحة ٥٠ — نفس حجم تمريرة ٢ القديمة المقاس آمن).
+//    شوبيفاي بتحجز التكلفة **المطلوبة** من الرصيد المشترك مقدّمًا، فـ`queryCost.requestedTotal` بيتسجّل —
+//    لو طلع عالي نزّل `QUEUE_PAGE_SIZE` لـ٢٥.
+const QUEUE_PAGE_SIZE = 50;    // صفحة الطابور — كل `ORDER_FIELDS`
+const QUEUE_MAX_PAGES = 20;    // حارس حلقة — ٥٠×٢٠ = ١٬٠٠٠ أوردر (المتوقع عشرات)؛ لو اتضرب `truncated`
+const S2_CYCLE_CHUNK  = 50;    // استعلام نوع دورة S2 — نفس الرقم المقاس آمن
+const CHECK_PAGE_SIZE = 250;   // فحص التطابق — حقول خفيفة (`CHECK_QUERY`)
+const CHECK_MAX_PAGES = 100;   // ٢٥٬٠٠٠ لكل سلسلة — حارس حلقة، والاقتطاع بيتعلن
 const SHOPIFY_API_VERSION = '2026-01';
 // ══════════════════════════════════════════════════════════════
 // §CORS — Option B (الأداة بتكتب على شوبيفاي)
@@ -641,28 +587,16 @@ function assertEnv(env, ...groups) {
 //
 // 🔴 **`package_whereabouts_s1`/`_s2` لسه مش قابلين للفلترة في `query`** —
 //    مقاس (١٠٬٠٠٠ صف — 15-09-2026)، والفلتر عليهم بيتجاهَل في صمت ويرجّع
-//    المتجر كله. القيد ده **ما اتلغاش** — راجع `docs/query-cost-experiment.md`
-//    بريبو الهب لبند مفتوح عن تفعيل Filtering على تعريف الميتافيلد نفسه
-//    (مورد نادر: ٥ تعريفات بس لكل مورد على مستوى المتجر).
+//    المتجر كله (ومن API `2026-10` بيرجّع **خطأ** بدل ما يتجاهل). وتفعيل Filtering على التعريف
+//    مقفول (٥ تعريفات بس للأوردرات). **الحل من v1.13.0: تاج `in_OFFICE_S1`/`in_OFFICE_S2`** — تاجات الأوردر
+//    قابلة للفلترة بلا حد (§CONSTANTS::office-tag). قبله كان الطابور بيمسح تاريخ `Returned`/`Cancelled` كله
+//    على تمريرتين (راجع `docs/query-cost-experiment.md` بريبو الهب — تاريخي).
 //
-// 🔴 **من v1.3.0: فلترة العهدة بتحصل في الـ Worker — مش في الواجهة زي v1.2.0.**
-//    تمريرتين بدل واحدة (`§QUEUE::STEP1`/`STEP2` تحت): تمريرة رخيصة بتحدد
-//    المرشّحين (عهدة = `Office`، بنفس أولوية `wocWarehouseGate` بالحرف)،
-//    وتمريرة تانية بتجيب التفاصيل الكاملة **للمرشّحين بس**. السبب: v1.2.0
-//    كانت بتجيب كل الحقول التقيلة لكل أوردر مطابق للحالة **قبل** ما تعرف لو
-//    هيتستبعد بعدين، وده اللي سبّب `THROTTLED` فعلي على المتجر الحقيقي.
-// ⚠️ **والرد للواجهة زي ما هو بالظبط** (نفس `shapeOrder`، نفس المفاتيح) —
-//    صفر تغيير في العقد. `wocWarehouseGate`/`wocWarehouseQueue` في
-//    `shared/shell.js` §WAREHOUSE-GATE لسه **المصدر الوحيد** للأهلية في
-//    الواجهة، وبتتطبّق على الرد **زي ما هي** — الفرق الوحيد إن عدد الصفوف
-//    الراجعة بقى أقل، لأن اللي اتشال أصلاً كان هيترمى في `wocWarehouseQueue`
-//    (تحقّق: `warehouse-return.html` و`index.html` بيطبّقوا الفلترة **فورًا**
-//    على `data.orders` بلا أي استخدام تاني للمصفوفة الخام قبلها).
-// ⛔ **وممنوع الاستنتاج إن الفلترة اتنقلت بالكامل للـ Worker** — باقي شروط
-//    الأهلية (الزون · المندوب · الحالة · وقت التغليف بميتافيلد الماكينة
-//    الصح) **لسه بالكامل في `wocWarehouseGate`**، زي ما هي. الـ Worker بيفلتر
-//    بند واحد بس (العهدة) لأنه هو اللي بيقلّل حجم البيانات التقيلة المطلوب
-//    جلبها — مش لأنه "أدق" من الواجهة.
+// 🔴 **التاج مسرّع للبحث بس — الميتافيلد هو الحقيقة:** الفلتر الاحتياطي (`splitReturnedQueue`/`splitEditedQueue`)
+//    بيتأكد إن العهدة على الماكينة الصح = `Office` فعلاً، وأي اختلاف بيرجع في `mismatches`.
+// ⚠️ **والرد للواجهة نفس عقد `shapeOrder`** — `ecoWarehouseGate`/`ecoWarehouseQueue` في `shared/gates.js`
+//    لسه **المصدر الوحيد** للأهلية في الواجهة (الزون · المندوب · الحالة · التغليف · العهدة) وبتتطبّق على الرد.
+//    الـ Worker بيفلتر: التاج (في الاستعلام) + المندوب مش بوسطة (المرتجعات بس) + العهدة `Office` (احتياطي).
 //
 // 🔴 **بس الحارس الحقيقي على الكتابة في `?action=scan` تحت** — حارس في الواجهة
 //    بس **مش حارس** (`ecommoda-order-lifecycle` §1.5): تاب مفتوح من ساعة
@@ -684,9 +618,7 @@ function assertEnv(env, ...groups) {
 // 🔴 **v1.6.0 (قرار أحمد 22-10-2026): الطابور بقى بعمود «العنوان» بدل «العميل»
 //    و«تاريخ الأوردر».** فـ`shippingAddress` بقى بيجيب أجزاء العنوان
 //    (`address1`/`address2`/`city`/`province`) بدل اسم العميل، و`createdAt`
-//    اتشال من الاستعلام ومن `shapeOrder` (مفيش مستهلك ليه). أرضية التاريخ
-//    (`computeOrdersSince`) بتتطبّق في **نص الاستعلام** (`created_at:>=`) —
-//    مش بقراءة الحقل — فشيله ما بيأثّرش عليها.
+//    اتشال من الاستعلام ومن `shapeOrder` (مفيش مستهلك ليه).
 const ORDER_FIELDS = `
   id
   legacyResourceId
@@ -708,31 +640,49 @@ const ORDER_FIELDS = `
   w2:      metafield(namespace: "custom", key: "package_whereabouts_s2") { value }
 `;
 
-// ─── §QUEUE::STEP1 — تمريرة رخيصة: هوية الأوردر + عهدة الطرد بس ───
-// 🔴 **السبب الوحيد لوجود التمريرة دي:** `package_whereabouts_s1`/`_s2` مش
-//    قابلين للفلترة في `query` — فمفيش طريقة نستبعد غير `Office` **في
-//    شوبيفاي نفسها**. التمريرة دي بتجيب أقل حقول ممكنة عشان نطبّق الاستبعاد
-//    ده **إحنا** بأرخص تكلفة ممكنة، قبل ما ندفع تكلفة باقي الحقول التقيلة
-//    (زون/مندوب/وقتَي تغليف) على أوردرات هتترمى أصلاً.
-// ⚠️ **`cancelledAt` مطلوب هنا — مش زينة.** `wocWarehouseGate` بتدّي أولوية
-//    S1 لو `cancelledAt` موجودة **حتى لو `status_2_r_e` هي اللي طابقت
-//    الاستعلام** — نفس المنطق منسوخ بالحرف في `mergeStep1` تحت.
-const STEP1_FIELDS = `
-  id
-  legacyResourceId
-  name
-  cancelledAt
-  w1: metafield(namespace: "custom", key: "package_whereabouts_s1") { value }
-  w2: metafield(namespace: "custom", key: "package_whereabouts_s2") { value }
-`;
-
-const STEP1_QUERY = `
-query WarehouseStep1($q: String!, $after: String, $n: Int!) {
+// ─── §QUEUE::QUEUE_QUERY — استعلام الطابور الواحد: كل `ORDER_FIELDS` + `tags` ───
+// `tags` هنا (مش في `ORDER_FIELDS`) عشان فلتر الأمان يعرف **من الداتا الطازة** لو تاج المكتب لسه على
+// الأوردر — فهرس بحث شوبيفاي بيتأخر ثواني، لكن `tags` المرجّعة طازة.
+const QUEUE_QUERY = `
+query WarehouseQueue($q: String!, $after: String, $n: Int!) {
   orders(first: $n, query: $q, sortKey: CREATED_AT, reverse: true, after: $after) {
-    nodes { ${STEP1_FIELDS} }
+    nodes { ${ORDER_FIELDS} tags }
     pageInfo { hasNextPage endCursor }
   }
 }`;
+
+// 🔴 **استعلامين بالتاج — ده كل اللي الطابور بيسأل عنه** (التاج بيقفل نطاق الاستعلام، والحالة بتحدد التاب):
+//    · المرتجعات: S1 `Returned`/`Cancelled` · S2 `Returned`، **والمندوب مش بوسطة** (قرار أحمد 03-12-2026 —
+//      `-courier:'Bosta'` بيشمل الأوردرات اللي مالهاش مندوب مسجّل، ومقيس حيًا). ⛔ الزون **مش** في الاستعلام:
+//      `ecoWarehouseGate` هي المصدر الوحيد للزون في الواجهة.
+//    · المعدّلة: S1 `Confirmed`/`Confirmed + Edit` · S2 `Confirmed + EXCHANGE` — **من غير مندوب**: الاستعلام
+//      مشترك لتابَي «أوردرات معدّلة» و«تحويل بوسطة» (التاني مندوبه بوسطة)، والتقسيم في `ecoEditedGate`.
+// ⚠️ `status:cancelled` (الملغي على شوبيفاي من غير `manual_status`) **مش** داخل الطابور بقرار أحمد.
+const QUEUE_Q_RETURNED =
+  `((tag:${OFFICE_TAG.s1} AND (metafields.custom.manual_status:'${S1_STATUS.RETURNED}' OR metafields.custom.manual_status:'${S1_STATUS.CANCELLED}'))` +
+  ` OR (tag:${OFFICE_TAG.s2} AND metafields.custom.status_2_r_e:'${S2_STATUS.RETURNED}'))` +
+  ` AND -metafields.custom.courier:'${COURIER_BOSTA}'`;
+const QUEUE_Q_EDITED =
+  `(tag:${OFFICE_TAG.s1} AND (metafields.custom.manual_status:'${S1_STATUS.CONFIRMED}' OR metafields.custom.manual_status:'${S1_STATUS.CONFIRMED_EDIT}'))` +
+  ` OR (tag:${OFFICE_TAG.s2} AND metafields.custom.status_2_r_e:'${S2_STATUS.CONFIRMED_EXCHANGE}')`;
+
+// ─── §QUEUE::tag helpers + mismatch row ───
+function hasOfficeTag(node, machine) {
+  const want = OFFICE_TAG[machine].toLowerCase();
+  return (node.tags || []).some(t => String(t).toLowerCase() === want);
+}
+// 🔴 صف «عليه تاج المكتب والعهدة مش Office» — بيرجع في `mismatches` والواجهة بتنبّه بيه بالاسم.
+function mismatchRow(node, machine, wa) {
+  return {
+    orderId: node.legacyResourceId || (node.id ? String(node.id).split('/').pop() : null),
+    orderName: node.name,
+    machine: machineLabel(machine),
+    tag: OFFICE_TAG[machine],
+    whereabouts: wa || null,
+    reason: 'tag_without_office',
+    message: `عليه تاج ${OFFICE_TAG[machine]} والعهدة ${wa ? `«${wa}»` : 'مش مسجّلة'} مش ${WA_VALUES.OFFICE}`,
+  };
+}
 
 // ─── §QUEUE::shapeOrder — شكل واحد للطابور وللسكان ───
 // ⚠️ الشكل ده **عقد مع الواجهة**: `wocWarehouseGate` في الـ shell بتقرا
@@ -770,72 +720,21 @@ function shapeOrder(o) {
   };
 }
 
-async function fetchStep1Page(env, token, q, opName, costLog, query = STEP1_QUERY) {
+async function fetchStep1Page(env, token, q, opName, costLog, query, pageSize, maxPages) {
   const out = [];
   let after = null, pages = 0, truncated = false;
-  while (pages < STEP1_MAX_PAGES) {
+  while (pages < maxPages) {
     const data = await shopifyGQL(env, token, query,
-      { q, after, n: STEP1_PAGE_SIZE }, opName, costLog);
+      { q, after, n: pageSize }, opName, costLog);
     const conn = data.data?.orders;
     if (!conn) throw new Error(`${opName}: رد شوبيفاي بلا \`orders\``);
     out.push(...(conn.nodes || []));
     pages++;
     if (!conn.pageInfo?.hasNextPage) { after = null; break; }
     after = conn.pageInfo.endCursor;
-    if (pages >= STEP1_MAX_PAGES) truncated = true;
+    if (pages >= maxPages) truncated = true;
   }
   return { nodes: out, truncated, pages, op: opName };
-}
-
-// ─── §QUEUE::STEP2 — التفاصيل الكاملة، للمرشّحين بس (بعد فلتر العهدة) ───
-const STEP2_QUERY = `
-query WarehouseStep2($ids: [ID!]!) {
-  nodes(ids: $ids) {
-    ... on Order { ${ORDER_FIELDS} }
-  }
-}`;
-
-async function fetchStep2Batch(env, token, gids, costLog) {
-  const out = [];
-  for (let i = 0; i < gids.length; i += STEP2_CHUNK) {
-    const chunk = gids.slice(i, i + STEP2_CHUNK);
-    const data = await shopifyGQL(env, token, STEP2_QUERY, { ids: chunk }, 'warehouseStep2', costLog);
-    for (const n of (data.data?.nodes || [])) if (n) out.push(n);
-  }
-  return out;
-}
-
-// ─── §QUEUE::mergeStep1 — أولوية الماكينة، منسوخة بالحرف من `wocWarehouseGate` ───
-// 🔴 **الأولوية: S1 الأول (لو الحالة طابقت أو `cancelledAt` موجودة)، وإلا S2.**
-//    نفس ترتيب `shared/shell.js §WAREHOUSE-GATE` سطر بسطر — أي اختلاف هنا
-//    بيخلّي أوردر يتفحص بميتافيلد غلط (`w2` بدل `w1` مثلًا) ويترفض أو يتقبل
-//    غلط **بلا أي خطأ في الكونسول**.
-//    ① أوردرات `s1Nodes` (`manual_status` طابق فعليًا — Returned أو Cancelled)
-//       — S1 مؤكَّد، فحص `w1`.
-//    ② أوردرات `s2OnlyNodes` (`status_2_r_e` طابق و`manual_status` ما طابقش)
-//       — لو `cancelledAt` موجودة: S1 برضه بيغلب (فحص `w1`)، بالظبط زي
-//       `wocWarehouseGate` (`s1Eligible = ... || !!o.cancelledAt`). غير كده: S2
-//       (فحص `w2`).
-// ⚠️ **التكرار بين الاستعلامات مش خطأ** — أوردر ممكن يطابق `manual_status`
-//    و`status_2_r_e` مع بعض (طرد S1 ملغي وطرد S2 راجع على نفس الأوردر). لو
-//    اتحسم في المسار S1 (خطوة ①)، خطوة ② بتتخطّاه (`candidates.has(id)`).
-function mergeStep1(s1Nodes, s2OnlyNodes) {
-  const candidates = new Map();   // orderId → { node, machine }
-  for (const n of s1Nodes) {
-    const id = n.legacyResourceId;
-    if (id && !candidates.has(id)) candidates.set(id, { node: n, machine: 's1' });
-  }
-  for (const n of s2OnlyNodes) {
-    const id = n.legacyResourceId;
-    if (!id || candidates.has(id)) continue;   // اتحسم في المسار S1 خلاص
-    candidates.set(id, { node: n, machine: n.cancelledAt ? 's1' : 's2' });
-  }
-  const survivors = [];
-  for (const { node, machine } of candidates.values()) {
-    const wa = machine === 's1' ? node.w1?.value : node.w2?.value;
-    if (wa === WA_VALUES.OFFICE) survivors.push(node.id);   // GID — جاهز لـ nodes(ids:)
-  }
-  return survivors;
 }
 
 // ─── §QUEUE::S2-CYCLE — «استبدال ولا استرجاع؟» لصفوف S2 (v1.7.0 · طلب أحمد 22-10-2026) ───
@@ -862,9 +761,9 @@ query WarehouseS2Cycle($ids: [ID!]!) {
 
 async function fetchS2CycleTypes(env, token, gids, costLog) {
   const out = new Map();   // gid → 'exchange' | 'return' | null
-  for (let i = 0; i < gids.length; i += STEP2_CHUNK) {
+  for (let i = 0; i < gids.length; i += S2_CYCLE_CHUNK) {
     const data = await shopifyGQL(env, token, S2_CYCLE_QUERY,
-      { ids: gids.slice(i, i + STEP2_CHUNK) }, 'warehouseS2Cycle', costLog);
+      { ids: gids.slice(i, i + S2_CYCLE_CHUNK) }, 'warehouseS2Cycle', costLog);
     for (const n of (data.data?.nodes || [])) {
       if (!n) continue;
       const live = (n.returns?.nodes || [])
@@ -877,82 +776,55 @@ async function fetchS2CycleTypes(env, token, gids, costLog) {
   return out;
 }
 
+// ─── §QUEUE::splitReturnedQueue — الفلتر الاحتياطي + الفرز، من غير أي نداء ───
+// 🔴 **الماكينة بنفس أولوية `ecoWarehouseGate` بالحرف:** S1 لو الحالة `Returned`/`Cancelled` أو الأوردر ملغي
+//    (`cancelledAt`)، وإلا S2 لو `Returned`. أي اختلاف هنا بيخلّي أوردر يتفحص بعهدة غلط **بلا أي خطأ**.
+// 🔴 **فلتر الأمان (قرار أحمد 03-12-2026):** العهدة على الماكينة دي لازم تكون `Office` فعلاً — التاج مسرّع
+//    للبحث بس. أوردر ماكينته عليها تاج المكتب والعهدة مش `Office` بيتشال من الطابور ويرجع في `mismatches`.
+//    ⚠️ لو تاج الماكينة **مش** موجود (الأوردر جه من تاج الماكينة التانية) بيتسيب بلا إنذار — نفس سلوك
+//    `mergeStep1` القديم.
+function splitReturnedQueue(nodes) {
+  const seen = new Set(), rows = [], mismatches = [];
+  for (const n of nodes) {
+    const id = n.legacyResourceId;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const s1 = n.s1?.value || '', s2 = n.s2?.value || '';
+    const machine = (S1_ELIGIBLE.has(s1) || n.cancelledAt) ? 's1' : (S2_ELIGIBLE.has(s2) ? 's2' : null);
+    if (!machine) continue;
+    const wa = machine === 's1' ? n.w1?.value : n.w2?.value;
+    if (wa === WA_VALUES.OFFICE) { rows.push(shapeOrder(n)); continue; }
+    if (hasOfficeTag(n, machine)) mismatches.push(mismatchRow(n, machine, wa));
+  }
+  return { rows, mismatches };
+}
+
+function queueCostOf(costLog, prefix, detail) {
+  const mine = costLog.filter(c => c.op.startsWith(prefix));
+  const sum = k => mine.reduce((s, c) => s + (c[k] || 0), 0);
+  return { calls: mine.length, pageSize: QUEUE_PAGE_SIZE, requestedTotal: sum('requested'), actualTotal: sum('actual'),
+           detail: detail.map(r => ({ op: r.op, pages: r.pages, truncated: r.truncated })) };
+}
+
 // ─── §QUEUE::handleReadyQueue ───
-// بيجيب **تلات استعلامات**: `manual_status = Returned` · `manual_status =
-// Cancelled` · `status_2_r_e = Returned`. أوردر ممكن يكون في أكتر من واحد —
-// بيتدمج بالـ id (`mergeStep1` فوق).
-//
-// ⚠️ **والتلاتة عليهم أرضية `created_at >= computeOrdersSince()`** — فوق في
-//    §CONSTANTS. نافذة **متحرّكة** (`ROLLING_WINDOW_DAYS` يوم) من v1.4.0،
-//    مش أرضية ثابتة — قرار v1.29.0 اترجع فيه صراحةً (قرار أحمد 19-09-2026).
-//
-// 🔴 **وفيه حالة مقصودة مش في الاستعلامات دي: الملغي على شوبيفاي نفسها**
-//    (`cancelledAt` من غير `manual_status = Cancelled`). فلتر `status:cancelled`
-//    كان هيرجّع **كل** ملغيات تاريخ المتجر، فاستُبعد من الطابور بقرار.
-//    ⚠️ **والأوردر ده بيتسكن عادي** — `evaluate` تحت بتقبل `cancelledAt`
-//       صراحةً. يعني هو **مش في القايمة بس السكانة بتشتغل عليه** — وده
-//       بالظبط معنى «القايمة عرض والـ Worker مرجع».
-//
-// 🔴 **من v1.3.0: تمريرتين مش واحدة (تجربة — `docs/query-cost-experiment.md`
-//    بريبو الهب).** تمريرة ١ رخيصة بتحدد المرشّحين (فلتر العهدة `Office`
-//    بيتطبّق **هنا** بنفس أولوية `wocWarehouseGate` — `mergeStep1` فوق)،
-//    وتمريرة ٢ بتجيب التفاصيل الكاملة **للمرشّحين بس** عبر `nodes(ids:)`.
-// ⚠️ **الرد للواجهة زي ما هو بالظبط** (نفس شكل `shapeOrder`، نفس المفاتيح) —
-//    صفر تغيير في العقد. الفرق الوحيد: عدد الصفوف الراجعة أقل من v1.2.0، لأن
-//    الواجهة كانت هترميها في `wocWarehouseQueue` أصلاً (صفر أثر على الشاشة).
-// ⚠️ **`queryCost` حقل تجريبي جديد في الرد** — للقياس بس، الواجهة مش محتاجة
-//    تقراه ومفيش أي اعتماد عليه. لو التجربة اتلغت، الحقل ده بيتشال بلا أي أثر.
+// 🔴 **v1.13.0: استعلام واحد بالتاج بكل الحقول** (`QUEUE_Q_RETURNED`) — الشرح الكامل في §CONSTANTS::office-tag.
+//    قبل كده: ٣ استعلامات بالحالة على ~١٨٬٥٠٠ أوردر في آخر ٢٥٠ يوم + تمريرة تفاصيل (أطول سلسلة ٤٩ صفحة).
+// ⚠️ **الرد للواجهة زي ما هو** (نفس `shapeOrder`) + `mismatches` + `queryMode: 'tag'`. و`ordersSince` بقى
+//    `null` (النافذة اتشالت) — الواجهة بتعرضه من الرد، فالسطر بيختفي لوحده.
+// ⚠️ استعلام نوع دورة S2 فاضل منفصل (`returns` محتاجة `read_returns`) — فشله مايوقّعش الطابور.
 async function handleReadyQueue(env, request) {
   assertEnv(env, 'shopify');
   const token = await getAccessToken(env);
   const costLog = [];
 
-  // ⚠️ الأرضية بتتحط على **التلات استعلامات** — واحد من غيرها معناه إن حالة
-  //    بتعرض أقدم من التانيتين، والجدول بيخلط النطاقين بلا أي إشارة.
-  // 🔴 بتتحسب لحظيًا هنا مش مرة واحدة وقت الـ cold start — نافذة متحرّكة
-  //    فعلاً لازم تتحرك مع كل نداء.
-  const ordersSince = computeOrdersSince();
-  const floor = ` AND created_at:>=${ordersSince}`;
+  const page = await fetchStep1Page(env, token, QUEUE_Q_RETURNED, 'warehouseQueue', costLog,
+                                    QUEUE_QUERY, QUEUE_PAGE_SIZE, QUEUE_MAX_PAGES);
+  const { rows, mismatches } = splitReturnedQueue(page.nodes);
 
-  const [s1Returned, s1Cancelled, s2Returned] = await Promise.all([
-    fetchStep1Page(env, token, `metafields.custom.manual_status:'${S1_STATUS.RETURNED}'${floor}`,
-                   'warehouseStep1_s1Returned', costLog),
-    fetchStep1Page(env, token, `metafields.custom.manual_status:'${S1_STATUS.CANCELLED}'${floor}`,
-                   'warehouseStep1_s1Cancelled', costLog),
-    fetchStep1Page(env, token, `metafields.custom.status_2_r_e:'${S2_STATUS.RETURNED}'${floor}`,
-                   'warehouseStep1_s2Returned', costLog),
-  ]);
-
-  const candidateGids = mergeStep1([...s1Returned.nodes, ...s1Cancelled.nodes], s2Returned.nodes);
-  const step1Truncated = s1Returned.truncated || s1Cancelled.truncated || s2Returned.truncated;
-
-  // 🟡 تفصيل لكل استعلام لوحده — بدون ده `step1Calls` رقم مجمّع بس ومش
-  //    بيقول أنهي استعلام من التلاتة هو اللي وصل لسقف الصفحات. أُضيف بعد
-  //    ما `truncated: true` ظهر فعليًا على `1.3.0` ومكناش عارفين مين السبب.
-  const step1Detail = [s1Returned, s1Cancelled, s2Returned].map(r => (
-    { op: r.op, pages: r.pages, truncated: r.truncated }
-  ));
-
-  // 🔴 حارس دفاعي — لو المرشّحين (بعد فلتر العهدة) زادوا عن السقف، نقتطع
-  //    ونعلن الاقتطاع، بدل ما الـ Worker يعلّق في عشرات نداءات nodes(ids:).
-  //    مش متوقّع عمليًا (الفلترة المفروض تقلّل العدد بمراحل)، بس §CONSTANTS::caps
-  //    مبدأ عام: مفيش حلقة من غير سقف.
-  const ids = candidateGids.slice(0, STEP2_MAX_IDS);
-  const step2Truncated = candidateGids.length > STEP2_MAX_IDS;
-
-  const detailNodes = ids.length ? await fetchStep2Batch(env, token, ids, costLog) : [];
-
-  const byId = new Map();
-  for (const n of detailNodes) {
-    const s = shapeOrder(n);
-    if (s.orderId) byId.set(s.orderId, s);
-  }
-
-  // 🔴 نوع دورة S2 — لصفوف S2 بس (نفس أولوية `ecoWarehouseGate`: S1 الأول). فشله
-  //    مايوقّعش الطابور: `s2Cycle: null` والواجهة بتكتب «استبدال/استرجاع».
+  // 🔴 نوع دورة S2 — لصفوف S2 بس (نفس أولوية `ecoWarehouseGate`: S1 الأول). فشله مايوقّعش الطابور:
+  //    `s2Cycle: null` والواجهة بتكتب «استبدال/استرجاع».
   let cycleTypeFailed = null;
-  const s2Rows = [...byId.values()].filter(o =>
-    o.s2 === S2_STATUS.RETURNED && !o.cancelledAt && !S1_ELIGIBLE.has(o.s1 || ''));
+  const s2Rows = rows.filter(o => o.s2 === S2_STATUS.RETURNED && !o.cancelledAt && !S1_ELIGIBLE.has(o.s1 || ''));
   if (s2Rows.length) {
     try {
       const cyc = await fetchS2CycleTypes(env, token, s2Rows.map(o => o.orderGid), costLog);
@@ -963,69 +835,37 @@ async function handleReadyQueue(env, request) {
     }
   }
 
-  const step1Cost = costLog.filter(c => c.op.startsWith('warehouseStep1')).reduce((s, c) => s + (c.actual || 0), 0);
-  const step2Cost = costLog.filter(c => c.op === 'warehouseStep2').reduce((s, c) => s + (c.actual || 0), 0);
-
   return json({
     ok: true,
-    orders: [...byId.values()],
-    truncated: step1Truncated || step2Truncated,
-    // 🟡 v1.7.0 — لو استعلام نوع دورة S2 فشل (غالبًا `read_returns` ناقصة): الصفوف بـ`s2Cycle: null`
+    orders: rows,
+    mismatches,
+    truncated: page.truncated,
     cycleTypeFailed,
-    // 🔴 الأرضية بترجع في الرد عشان **الواجهة تعرضها من هنا** — مش مكتوبة
-    //    بالإيد هناك. رقمان يفترقوا في صمت هو درس R1 بالحرف.
-    ordersSince,
+    ordersSince: null,
+    queryMode: 'tag',
     fetchedAt: new Date().toISOString(),
-    // 🟡 تجريبي — راجع docs/query-cost-experiment.md بريبو الهب. مفيش أي
-    //    اعتماد من الواجهة عليه، وحذفه بلا أي أثر.
-    queryCost: {
-      step1Calls:          costLog.filter(c => c.op.startsWith('warehouseStep1')).length,
-      step1ActualTotal:    step1Cost,
-      step2Calls:          costLog.filter(c => c.op === 'warehouseStep2').length,
-      step2ActualTotal:    step2Cost,
-      totalActual:         step1Cost + step2Cost,
-      candidatesAfterStep1: candidateGids.length,
-      detailsFetched:       detailNodes.length,
-      step1Detail,          // [{ op, pages, truncated }, …] — لكل استعلام لوحده
-    },
+    queryCost: { ...queueCostOf(costLog, 'warehouseQueue', [page]), candidates: rows.length, mismatches: mismatches.length },
   }, 200, request);
 }
 
 // ══════════════════════════════════════════════════════════════
-// §EDITED — طابور «أوردرات معدّلة» + «تحويل بوسطة» (v1.10.0 · طلب أحمد 25-10-2026)
+// §EDITED — طابور «أوردرات معدّلة» + «تحويل بوسطة» (v1.10.0 · طلب أحمد 25-10-2026 · بالتاج من v1.13.0)
 // ══════════════════════════════════════════════════════════════
 // 🔴 **استعلام واحد مشترك للتابين** — المصدر واحد (حالات عابرة: `Confirmed` · `Confirmed + Edit` ·
 //    S2 `Confirmed + EXCHANGE`)، والفرق (المندوب/الزون) فلتر عرض في `ecoEditedGate` بالهب. استعلامين
-//    كانوا هيضاعفوا تكلفة شوبيفاي لنفس الرد. ⛔ ومنفصل عن `get_ready_to_warehouse` بقرار: حالاته
-//    نهائية وبتتراكم (آلاف)، وده عشرات — دمجهم بيربط فشلهم وبيخلط `truncated`.
+//    كانوا هيضاعفوا تكلفة شوبيفاي لنفس الرد. ⛔ ومنفصل عن `get_ready_to_warehouse` بقرار: دمجهم بيربط فشلهم
+//    وبيخلط `truncated`.
+// ⚠️ **من v1.13.0 الاستعلام بالتاج** (`QUEUE_Q_EDITED`) وبكل الحقول من أول نداء — من غير مندوب (التابين
+//    مختلفين فيه، والتقسيم في الواجهة).
 // ⚠️ **فلتر `query` على الميتافيلد ممكن يلقط أكتر من المطلوب** (مثلاً `WhatsApp-Confirmed`) — فبنفلتر
 //    بالقيمة الحرفية في الكود (`S1_EDITED`/`S2_EDITED`)، والاستعلام بس بيضيّق النطاق.
-// ⚠️ **التمريرة ١ فيها وقتَي التغليف كمان** (خفيف) عشان نستبعد غير المتغلّف قبل التفاصيل الكاملة.
 // ⚠️ **والعهدة `Office` بس في الطابور** (نفس قرار المرتجعات) — فلتر عرض، `evaluateEdited` بيقبل الباقي.
-const EDITED_STEP1_FIELDS = `
-  id
-  legacyResourceId
-  name
-  cancelledAt
-  s1: metafield(namespace: "custom", key: "manual_status") { value }
-  s2: metafield(namespace: "custom", key: "status_2_r_e") { value }
-  p1: metafield(namespace: "custom", key: "s1_packing_date_time") { value }
-  p2: metafield(namespace: "custom", key: "s2_packing_date_time") { value }
-  w1: metafield(namespace: "custom", key: "package_whereabouts_s1") { value }
-  w2: metafield(namespace: "custom", key: "package_whereabouts_s2") { value }
-`;
-const EDITED_STEP1_QUERY = `
-query EditedStep1($q: String!, $after: String, $n: Int!) {
-  orders(first: $n, query: $q, sortKey: CREATED_AT, reverse: true, after: $after) {
-    nodes { ${EDITED_STEP1_FIELDS} }
-    pageInfo { hasNextPage endCursor }
-  }
-}`;
 
-// أولوية الماكينة زي `evaluateEdited`: S1 الأول، وإلا S2. الملغي مستبعَد (شغل تاب المرتجعات).
-function mergeEditedStep1(nodes) {
-  const seen = new Set();
-  const survivors = [];
+// أولوية الماكينة زي `evaluateEdited`: S1 الأول، وإلا S2. الملغي/المرتجع مستبعَد (شغل تاب المرتجعات).
+// 🔴 فلتر الأمان زي `splitReturnedQueue`: العهدة لازم `Office` فعلاً، واللي عليه التاج والعهدة غير كده
+//    بيرجع في `mismatches`.
+function splitEditedQueue(nodes) {
+  const seen = new Set(), rows = [], mismatches = [];
   for (const n of nodes) {
     const id = n.legacyResourceId;
     if (!id || seen.has(id)) continue;
@@ -1034,58 +874,155 @@ function mergeEditedStep1(nodes) {
     const s1 = n.s1?.value || '', s2 = n.s2?.value || '';
     const machine = S1_EDITED.has(s1) ? 's1' : (S2_EDITED.has(s2) ? 's2' : null);
     if (!machine) continue;
+    const wa = machine === 's1' ? n.w1?.value : n.w2?.value;
+    if (wa !== WA_VALUES.OFFICE) {
+      if (hasOfficeTag(n, machine)) mismatches.push(mismatchRow(n, machine, wa));
+      continue;
+    }
     const packed = machine === 's1' ? n.p1?.value : n.p2?.value;
     if (!packed) continue;
-    const wa = machine === 's1' ? n.w1?.value : n.w2?.value;
-    if (wa === WA_VALUES.OFFICE) survivors.push(n.id);
+    rows.push(shapeOrder(n));
   }
-  return survivors;
+  return { rows, mismatches };
 }
 
 async function handleEditedQueue(env, request) {
   assertEnv(env, 'shopify');
   const token = await getAccessToken(env);
   const costLog = [];
-  const ordersSince = computeOrdersSince();
-  const floor = ` AND created_at:>=${ordersSince}`;
 
-  const [s1Confirmed, s1Edit, s2Exchange] = await Promise.all([
-    fetchStep1Page(env, token, `metafields.custom.manual_status:'${S1_STATUS.CONFIRMED}'${floor}`,
-                   'editedStep1_s1Confirmed', costLog, EDITED_STEP1_QUERY),
-    fetchStep1Page(env, token, `metafields.custom.manual_status:'${S1_STATUS.CONFIRMED_EDIT}'${floor}`,
-                   'editedStep1_s1Edit', costLog, EDITED_STEP1_QUERY),
-    fetchStep1Page(env, token, `metafields.custom.status_2_r_e:'${S2_STATUS.CONFIRMED_EXCHANGE}'${floor}`,
-                   'editedStep1_s2Exchange', costLog, EDITED_STEP1_QUERY),
-  ]);
-
-  const candidateGids = mergeEditedStep1([...s1Confirmed.nodes, ...s1Edit.nodes, ...s2Exchange.nodes]);
-  const step1Truncated = s1Confirmed.truncated || s1Edit.truncated || s2Exchange.truncated;
-  const ids = candidateGids.slice(0, STEP2_MAX_IDS);
-  const step2Truncated = candidateGids.length > STEP2_MAX_IDS;
-  const detailNodes = ids.length ? await fetchStep2Batch(env, token, ids, costLog) : [];
-
-  const byId = new Map();
-  for (const n of detailNodes) {
-    const s = shapeOrder(n);
-    if (s.orderId) byId.set(s.orderId, s);
-  }
-  const sum = pre => costLog.filter(c => c.op.startsWith(pre)).reduce((t, c) => t + (c.actual || 0), 0);
+  const page = await fetchStep1Page(env, token, QUEUE_Q_EDITED, 'editedQueue', costLog,
+                                    QUEUE_QUERY, QUEUE_PAGE_SIZE, QUEUE_MAX_PAGES);
+  const { rows, mismatches } = splitEditedQueue(page.nodes);
 
   return json({
     ok: true,
-    orders: [...byId.values()],
-    truncated: step1Truncated || step2Truncated,
-    ordersSince,
+    orders: rows,
+    mismatches,
+    truncated: page.truncated,
+    ordersSince: null,
+    queryMode: 'tag',
     fetchedAt: new Date().toISOString(),
-    queryCost: {
-      step1Calls: costLog.filter(c => c.op.startsWith('editedStep1')).length,
-      step1ActualTotal: sum('editedStep1'),
-      step2Calls: costLog.filter(c => c.op === 'warehouseStep2').length,
-      step2ActualTotal: sum('warehouseStep2'),
-      candidatesAfterStep1: candidateGids.length,
-      detailsFetched: detailNodes.length,
-      step1Detail: [s1Confirmed, s1Edit, s2Exchange].map(r => ({ op: r.op, pages: r.pages, truncated: r.truncated })),
+    queryCost: { ...queueCostOf(costLog, 'editedQueue', [page]), candidates: rows.length, mismatches: mismatches.length },
+  }, 200, request);
+}
+
+// ══════════════════════════════════════════════════════════════
+// §CHECK — «فحص تطابق تاج المكتب» (v1.13.0 · طلب أحمد 03-12-2026) — قراءة بحتة
+// ══════════════════════════════════════════════════════════════
+// 🔴 **ليه موجود:** الاستعلام بالتاج مايقدرش يلقط الاتجاه الخطير — عهدة `Office` والتاج **ناقص** (الطرد
+//    بيختفي من الطابور في صمت). الفحص ده بيمسح **بالطريقة القديمة** (الحالة) ويقارن العهدة بالتاج:
+//    · `missingTag` 🔴 عهدة `Office` على الماكينة والتاج ناقص — اللي مختفي من الطابور.
+//    · `staleTag`   🟡 تاج موجود والعهدة مش `Office` — تاج بقى زيادة (مثلًا تعديل يدوي من الأدمن).
+//    وبيلقط كمان أي تعديل يدوي على الميتافيلد أو التاج.
+// ⚠️ **تقيل عن قصد** (ثواني طويلة — نفس بطء الاستعلام القديم) وبيشتغل **بضغطة يدوية بس**، مش مع فتح
+//    الصفحة. قراءة بحتة: صفر كتابة على شوبيفاي وصفر صف في D1، والتصليح بإيد الموظف من الأدمن.
+// ⚠️ سلاسل بتتجاب مع بعض (٦ بالحالة + ٢ بالتاج). لو ظهر `THROTTLED` أعد المحاولة بعد دقيقة.
+const CHECK_QUERY = `
+query OfficeTagCheck($q: String!, $after: String, $n: Int!) {
+  orders(first: $n, query: $q, sortKey: CREATED_AT, reverse: true, after: $after) {
+    nodes {
+      id legacyResourceId name cancelledAt tags
+      s1: metafield(namespace: "custom", key: "manual_status") { value }
+      s2: metafield(namespace: "custom", key: "status_2_r_e") { value }
+      w1: metafield(namespace: "custom", key: "package_whereabouts_s1") { value }
+      w2: metafield(namespace: "custom", key: "package_whereabouts_s2") { value }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}`;
+const CHECK_LIST_MAX = 1000;   // حارس حجم الرد — الاقتطاع بيتعلن
+
+async function handleCheckOfficeTags(env, request, url) {
+  assertEnv(env, 'shopify');
+  const token = await getAccessToken(env);
+  const costLog = [];
+
+  // `since=YYYY-MM-DD` اختياري يضيّق سلاسل الحالة — الافتراضي بلا أرضية (الفحص لازم يشوف كل حاجة).
+  const sinceRaw = String(url.searchParams.get('since') || '').trim();
+  const since = /^\d{4}-\d{2}-\d{2}$/.test(sinceRaw) ? sinceRaw : null;
+  const floor = since ? ` AND created_at:>=${since}` : '';
+  const ms = (k, v) => `metafields.custom.${k}:'${v}'${floor}`;
+
+  // kind: returned | edited — بيحدد أولوية الماكينة (نفس البوابتين بالحرف)
+  const statusChains = [
+    { op: 'check_s1Returned',  kind: 'returned', q: ms('manual_status', S1_STATUS.RETURNED) },
+    { op: 'check_s1Cancelled', kind: 'returned', q: ms('manual_status', S1_STATUS.CANCELLED) },
+    { op: 'check_s2Returned',  kind: 'returned', q: ms('status_2_r_e', S2_STATUS.RETURNED) },
+    { op: 'check_s1Confirmed', kind: 'edited',   q: ms('manual_status', S1_STATUS.CONFIRMED) },
+    { op: 'check_s1Edit',      kind: 'edited',   q: ms('manual_status', S1_STATUS.CONFIRMED_EDIT) },
+    { op: 'check_s2Exchange',  kind: 'edited',   q: ms('status_2_r_e', S2_STATUS.CONFIRMED_EXCHANGE) },
+  ];
+  const tagChains = [
+    { op: 'check_tagS1', machine: 's1', q: `tag:${OFFICE_TAG.s1}` },
+    { op: 'check_tagS2', machine: 's2', q: `tag:${OFFICE_TAG.s2}` },
+  ];
+  const run = c => fetchStep1Page(env, token, c.q, c.op, costLog, CHECK_QUERY, CHECK_PAGE_SIZE, CHECK_MAX_PAGES);
+  const results = await Promise.all([...statusChains, ...tagChains].map(run));
+  const statusRes = results.slice(0, statusChains.length);
+  const tagRes    = results.slice(statusChains.length);
+
+  const missingTag = [], staleTag = [];
+  const seenMissing = new Set(), seenStale = new Set();
+  const row = (n, machine, wa, why) => ({
+    orderId: n.legacyResourceId || String(n.id || '').split('/').pop(), orderName: n.name,
+    machine: machineLabel(machine), tag: OFFICE_TAG[machine], whereabouts: wa || null,
+    s1: n.s1?.value || null, s2: n.s2?.value || null, why,
+  });
+
+  // 🔴 ① عهدة Office والتاج ناقص — بنفس أولوية البوابتين
+  statusChains.forEach((c, i) => {
+    for (const n of statusRes[i].nodes) {
+      const s1 = n.s1?.value || '', s2 = n.s2?.value || '';
+      let machine = null;
+      if (c.kind === 'returned') {
+        machine = (S1_ELIGIBLE.has(s1) || n.cancelledAt) ? 's1' : (S2_ELIGIBLE.has(s2) ? 's2' : null);
+      } else {
+        if (n.cancelledAt || S1_ELIGIBLE.has(s1)) continue;   // شغل تاب المرتجعات
+        machine = S1_EDITED.has(s1) ? 's1' : (S2_EDITED.has(s2) ? 's2' : null);
+      }
+      if (!machine) continue;
+      const wa = machine === 's1' ? n.w1?.value : n.w2?.value;
+      if (wa !== WA_VALUES.OFFICE || hasOfficeTag(n, machine)) continue;
+      const key = `${n.legacyResourceId}:${machine}`;
+      if (seenMissing.has(key)) continue;
+      seenMissing.add(key);
+      missingTag.push(row(n, machine, wa, 'عهدة Office والتاج ناقص — الطرد مش هيظهر في الطابور'));
+    }
+  });
+
+  // 🟡 ② تاج موجود والعهدة مش Office
+  tagChains.forEach((c, i) => {
+    for (const n of tagRes[i].nodes) {
+      const wa = c.machine === 's1' ? n.w1?.value : n.w2?.value;
+      if (wa === WA_VALUES.OFFICE) continue;
+      const key = `${n.legacyResourceId}:${c.machine}`;
+      if (seenStale.has(key)) continue;
+      seenStale.add(key);
+      staleTag.push(row(n, c.machine, wa, wa === WA_VALUES.WAREHOUSE
+        ? 'العهدة «Warehouse» والتاج لسه موجود — شيله'
+        : `التاج موجود والعهدة ${wa ? `«${wa}»` : 'مش مسجّلة'} مش Office`));
+    }
+  });
+
+  const all = [...statusRes, ...tagRes];
+  const sum = k => costLog.reduce((s, c) => s + (c[k] || 0), 0);
+  const truncated = all.some(r => r.truncated);
+  return json({
+    ok: true,
+    checkedAt: new Date().toISOString(),
+    since,
+    summary: {
+      missingTag: missingTag.length, staleTag: staleTag.length,
+      ordersScanned: all.reduce((s, r) => s + r.nodes.length, 0),
+      taggedS1: tagRes[0].nodes.length, taggedS2: tagRes[1].nodes.length,
     },
+    missingTag: missingTag.slice(0, CHECK_LIST_MAX),
+    staleTag:   staleTag.slice(0, CHECK_LIST_MAX),
+    listTruncated: missingTag.length > CHECK_LIST_MAX || staleTag.length > CHECK_LIST_MAX,
+    truncated,
+    queryCost: { calls: costLog.length, pageSize: CHECK_PAGE_SIZE, requestedTotal: sum('requested'), actualTotal: sum('actual'),
+                 detail: all.map(r => ({ op: r.op, pages: r.pages, truncated: r.truncated })) },
   }, 200, request);
 }
 
@@ -1327,6 +1264,43 @@ async function writeWhereabouts(env, token, orderGid, machine) {
   return wrote.value;
 }
 
+// ─── §SCAN::removeOfficeTag — شيل تاج المكتب بعد ما `Warehouse` تنجح (v1.13.0 · قرار أحمد 03-12-2026) ───
+// 🔴 **القاعدة:** `in_OFFICE_Sx` ⟺ `package_whereabouts_sx = Office` — الأداة دي هي اللي بتشيل التاج لما
+//    بتكتب `Warehouse`، **بعد** ما الكتابة تنجح (مش قبلها: التاج اللي اتشال والعهدة لسه `Office` = الطرد
+//    يختفي من الطابور في صمت، وهو الاتجاه الخطير). ⛔ `writeWhereabouts` هي **الدالة الوحيدة** اللي بتكتب
+//    `Warehouse` — فمفيش مسار بيكتب من غير ما يمرّ بالشيل.
+// ⚠️ بتشيل تاج **الماكينة دي بس** — لو الأوردر عليه التاجين، تاج الماكينة التانية بيفضل.
+// ⚠️ `tagsRemove` على تاج مش موجود **مابترميش** — فمفيش حاجة تتفحص قبل.
+// ⚠️ **مابترميش أبدًا** — العهدة اتكتبت فعلاً، فالفشل `warning` ظاهر (`untagWarning`) مش `error`، ومسجّل في
+//    D1 (`extra.officeTag`). ومفيش شيل على مسار `already` (الأوردر أصلاً `Warehouse`، مفيش كتابة).
+const TAGS_REMOVE = `
+mutation RemoveOfficeTag($id: ID!, $tags: [String!]!) {
+  tagsRemove(id: $id, tags: $tags) {
+    node { id }
+    userErrors { field message }
+  }
+}`;
+
+async function removeOfficeTag(env, token, orderGid, machine) {
+  const tag = OFFICE_TAG[machine];
+  try {
+    const data = await shopifyGQL(env, token, TAGS_REMOVE, { id: orderGid, tags: [tag] }, 'tagsRemove');
+    const res  = data.data?.tagsRemove;
+    const errs = res?.userErrors || [];
+    if (errs.length) throw new Error(errs.map(e => e.message).join(' | '));
+    if (!res?.node?.id) throw new Error('شوبيفاي ما أكدتش الشيل (مفيش node راجع)');
+    return { ok: true, tag };
+  } catch (e) {
+    return { ok: false, tag, error: String(e?.message || e).slice(0, 200) };
+  }
+}
+function untagWarning(u) {
+  return `العهدة اتكتبت «في المخزن» لكن تاج ${u.tag} ما اتشالش (${u.error}) — شيله من الأدمن، وإلا هيظهر في «فحص التاج»`;
+}
+function officeTagExtra(u) {
+  return u ? { tag: u.tag, removed: u.ok, ...(u.ok ? {} : { error: u.error }) } : undefined;
+}
+
 // ─── §SCAN::handleScan ───
 // 🔴 **قاعدة عدم الضياع (worker-builder ⑭): كل سكانة بتسيب صف واحد بالظبط** —
 //    يا `update` يا `rejected`. صفر صفوف = سؤال «الأوردر ده اتسكن ولا لأ؟»
@@ -1391,7 +1365,12 @@ async function handleScan(env, request) {
     wrote = await writeWhereabouts(env, token, order.orderGid, v.machine);
   } catch (e) { error = e.message; }
 
-  const result = error ? 'error' : (v.warnings && v.warnings.length ? 'warning' : 'success');
+  // 🔴 v1.13.0 — شيل تاج المكتب بعد نجاح الكتابة (§SCAN::removeOfficeTag). فشله warning مش error.
+  const warnings = [...(v.warnings || [])];
+  const officeTag = error ? null : await removeOfficeTag(env, token, order.orderGid, v.machine);
+  if (officeTag && !officeTag.ok) warnings.push(untagWarning(officeTag));
+
+  const result = error ? 'error' : (warnings.length ? 'warning' : 'success');
   const logged = await safeLog(env, {
     // ⚠️ `update` — القيمة دي **مسجّلة أصلاً** لصف `metafields_change` في
     //    `ecommoda-constants` §7، والفصل بيحصل بـ`extra.sourceTool`. قيمة
@@ -1399,7 +1378,7 @@ async function handleScan(env, request) {
     tool: TOOL_NAME, type: 'update', employee,
     orderId: order.orderId, orderName: order.orderName,
     valueBefore: before, valueAfter: error ? null : WA_TARGET,
-    notes: error || [MODE_NOTE[mode], ...(v.warnings || [])].filter(Boolean).join(' · ') || null,
+    notes: error || [MODE_NOTE[mode]].concat(warnings).filter(Boolean).join(' · ') || null,
     extra: {
       sourceTool: SOURCE_TOOL,
       result, stage: 'write', machine: machineLabel(v.machine), mode,
@@ -1408,7 +1387,8 @@ async function handleScan(env, request) {
       packedAt: packedAtOf(order, v),
       packedBy: packedByOf(order, v),
       acknowledged: ack || undefined,
-      warnings: (v.warnings && v.warnings.length) ? v.warnings : undefined,
+      warnings: warnings.length ? warnings : undefined,
+      officeTag: officeTagExtra(officeTag),
       cairoDate: cairoDate(),
     },
   });
@@ -1416,7 +1396,7 @@ async function handleScan(env, request) {
   return json({
     ok: !error, result, code: error ? 'write_failed' : 'written',
     message: error || null, order, machine: v.machine,
-    warnings: v.warnings || [], valueBefore: before, valueAfter: wrote, ...logged,
+    warnings, valueBefore: before, valueAfter: wrote, ...logged,
   }, 200, request);
 }
 
@@ -1702,6 +1682,9 @@ async function handleReceiveOrder(env, request) {
 
   // ② الدفتر — بعد نجاح الكتابة بس
   const warnings = [...(v.warnings || [])];
+  // 🔴 v1.13.0 — شيل تاج المكتب بعد نجاح الكتابة (§SCAN::removeOfficeTag). فشله warning مش error.
+  const officeTag = error ? null : await removeOfficeTag(env, token, order.orderGid, v.machine);
+  if (officeTag && !officeTag.ok) warnings.push(untagWarning(officeTag));
   let ledger = null;
   const missingUnits = units.filter(u => missing.includes(u.key));
   if (!error && units.length) {
@@ -1745,6 +1728,7 @@ async function handleReceiveOrder(env, request) {
       packedBy: packedByOf(order),
       acknowledged: ack || undefined,
       warnings: warnings.length ? warnings : undefined,
+      officeTag: officeTagExtra(officeTag),
       itemByItem: true, itemsSource, cycleKey: cycleKey || undefined,
       units: units.length, unitsMissing: missingUnits.length || undefined,
       // 1.9.0: تفاصيل المنتجات في السجل — SKU وعدد القطع (وعدد الناقص) لكل صنف. الواجهة بتعرضها في تاب «سجل العمليات».
@@ -2023,13 +2007,26 @@ async function handleDiag(env, request) {
     ? `${_lastQueryCost.op}: requested=${_lastQueryCost.requested} · actual=${_lastQueryCost.actual}`
     : 'لسه مفيش استعلام في الاستدعاء ده');
 
-  // ⑤ أرضية تاريخ الأوردر — معلومة، مش نجاح ولا فشل
-  push(true, 'أرضية تاريخ الأوردر', `نافذة متحرّكة ${ROLLING_WINDOW_DAYS} يوم — الطابور بيعرض `
-    + `أوردرات من ${computeOrdersSince()} فأحدث · `
-    + `سقف تمريرة ١: ${STEP1_PAGE_SIZE * STEP1_MAX_PAGES} أوردر لكل استعلام (حقول خفيفة) · `
-    + `سقف تمريرة ٢: ${STEP2_MAX_IDS} مرشّح (حقول كاملة)`,
-    'الأرضية عرض بس — الأوردر الأقدم منها بيتسكن عادي والـ Worker بيكتب عليه. '
-    + 'شبكة الأمان المطلوبة مع النافذة المتحرّكة (تقرير دوري) بند مفتوح — راجع CLAUDE.md');
+  // ⑤ طريقة استعلام الطابور (v1.13.0) — معلومة: بالتاج، من غير نافذة تاريخ
+  push(true, 'استعلام الطابور (تاج المكتب)',
+    `استعلام واحد بالتاج لكل تاب · صفحة ${QUEUE_PAGE_SIZE} · سقف ${QUEUE_PAGE_SIZE * QUEUE_MAX_PAGES} أوردر (حارس حلقة) · `
+    + `التاجات: ${OFFICE_TAG.s1} / ${OFFICE_TAG.s2}`,
+    'التاج مسرّع للبحث بس — الميتافيلد هو الحقيقة، والفلتر الاحتياطي بيرجّع mismatches. '
+    + 'القاعدة: in_OFFICE_Sx موجود ⟺ package_whereabouts_sx = Office — راجع CLAUDE.md');
+
+  // ⑤-ب عدد الطرود اللي عليها تاج المكتب فعلاً (قراءة رخيصة) — صفر معناه إن الـ Backfill ما اتعملش لسه
+  try {
+    assertEnv(env, 'shopify');
+    const token = await getAccessToken(env);
+    const tc = await shopifyGQL(env, token,
+      `query { s1: ordersCount(query: "tag:${OFFICE_TAG.s1}", limit: null) { count } s2: ordersCount(query: "tag:${OFFICE_TAG.s2}", limit: null) { count } }`,
+      {}, 'diagOfficeTags');
+    const n1 = tc.data?.s1?.count ?? 0, n2 = tc.data?.s2?.count ?? 0;
+    push(true, 'تاجات المكتب على شوبيفاي', `${OFFICE_TAG.s1}: ${n1} طرد · ${OFFICE_TAG.s2}: ${n2} طرد`,
+         (n1 + n2) === 0 ? 'صفر طرد — الطابور هيفتح فاضي لحد ما أداة المكتب تبدأ تضيف التاج والـ Backfill يتعمل' : undefined);
+  } catch (e) {
+    push(false, 'تاجات المكتب على شوبيفاي', `FAILED: ${e.message}`);
+  }
 
   // ⑥ الأصل
   const origin = request.headers.get('Origin') || '(بلا Origin)';
@@ -2086,6 +2083,7 @@ export default {
       // ─── §QUEUE ───────────────────────────────────────────────
       if (action === 'get_ready_to_warehouse') return await handleReadyQueue(env, request);
       if (action === 'get_ready_edited')       return await handleEditedQueue(env, request);   // v1.10.0 — مشترك لتابَي المعدّلة وتحويل بوسطة
+      if (action === 'check_office_tags')      return await handleCheckOfficeTags(env, request, url);   // v1.13.0 — قراءة بحتة، ضغطة يدوية
 
       // ─── §SCAN ────────────────────────────────────────────────
       if (action === 'scan') {
