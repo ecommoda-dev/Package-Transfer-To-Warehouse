@@ -2,7 +2,7 @@
 
 # مرتجعات + لواغي المكتب — Package Transfer To Warehouse (`Package-Transfer-To-Warehouse`)
 
-![version](https://img.shields.io/badge/worker-v1.14.0-blue)
+![version](https://img.shields.io/badge/worker-v1.14.1-blue)
 
 **بتعمل إيه:** بتسجّل رجوع الطرد **للمخزن**. الموظف بيسكن باركود الأوردر
 المرتجع أو الملغي، والأداة بتكتب `custom.package_whereabouts_s1` (أو `_s2`
@@ -21,6 +21,14 @@
 > المسجّلة في `ecommoda-order-lifecycle` → `references/package-whereabouts.md`
 > §5، واللي `Package-Transfer-To-Office/CLAUDE.md` سابها بند مفتوح صريح:
 > «الطرد اللي عهدته `Office` والأوردر ملغي/مرتجع → سكان يرجّعه `Warehouse`».
+
+## ⚡ v1.14.1 — تبسيط `order_items`/`receive_order` + قياس التكلفة (طلب أحمد 05-12-2026)
+
+- **استعلام واحد لكل أوردر:** الأوردر وقطعه (S1 و S2) بيتقروا في استعلام `OrderWithItems` واحد بدل اتنين (`resolveOrder(..., withItems)` + `itemsFromNode`). التقسيم القديم بين استعلام S1 وS2 اتشال — لو `read_returns` ناقصة الاستعلام بيفشل بخطأ واضح و`?action=diag` بيقول، وبنصلّح الصلاحية.
+- **كاش للتوكن:** `getAccessToken` بتحتفظ بالتوكن ١٠ دقايق في ذاكرة الـ isolate (بدل نداء OAuth لكل أوردر)، وبيتمسح لو شوبيفاي رجّعت 401.
+- **`queryCost` في رد `order_items`:** `{ calls, requested, actual, detail }` — للقياس بس (الواجهة مش معتمدة عليه).
+- ⚠️ **لسه مقيسش على شوبيفاي الحقيقي:** الاستعلام المدموج أتقل من كل واحد لوحده — راقب `queryCost.requested` (السقف 1000). لو قرّب، ارجع تفصل S2.
+- 🔴 **Promote مطلوب.** `warehouse.min` ما اتغيّرش (العقد ما اتغيّرش).
 
 ## 🔁 v1.14.0 — مطابقة `ecommoda-order-lifecycle` v1.15.0 (طلب أحمد 03-12-2026)
 
