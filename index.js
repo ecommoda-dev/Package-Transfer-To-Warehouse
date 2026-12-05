@@ -1112,14 +1112,14 @@ const ORDER_BY_NAME_QUERY = `query OrderByName($q: String!) { orders(first: 5, q
 // ⚠️ والبحث بالاسم **بحث مش قراءة** (`shopify-graphql-helper`): `name:#5362`
 //    بيطابق `#53621` كمان. المطابقة التامة على الاسم الراجع **إلزامية** —
 //    من غيرها الأداة بتكتب `Warehouse` على **أوردر تاني**.
-async function resolveOrder(env, token, code) {
+async function resolveOrder(env, token, code, costLog = null) {
   const raw    = String(code || '').trim();
   const digits = raw.replace(/\D/g, '');
   if (!digits) return { order: null, reason: 'الباركود ما فيهوش أرقام — اسكنه تاني' };
 
   if (digits.length >= 10) {
     const data = await shopifyGQL(env, token, ORDER_BY_ID_QUERY,
-      { id: `gid://shopify/Order/${digits}` }, 'orderById');
+      { id: `gid://shopify/Order/${digits}` }, 'orderById', costLog);
     const node = data.data?.order;
     if (!node) return { order: null, reason: `مفيش أوردر على شوبيفاي بالرقم ${digits}` };
     return { order: shapeOrder(node) };
@@ -1127,7 +1127,7 @@ async function resolveOrder(env, token, code) {
 
   const wanted = `#${digits}`;
   const data   = await shopifyGQL(env, token, ORDER_BY_NAME_QUERY,
-    { q: `name:${wanted}` }, 'orderByName');
+    { q: `name:${wanted}` }, 'orderByName', costLog);
   const nodes  = data.data?.orders?.nodes || [];
   const hit    = nodes.find(n => n.name === wanted);
   if (!hit) {
@@ -1591,10 +1591,10 @@ function addItem(map, li, qty) {
 // ─── §RECEIVE::fetchOrderItems — قطع الطرد الفعلية حسب الماكينة ───
 // بيرجّع { items, cycleKey, itemsSource } — و`items = []` معناه «ما قدرناش
 // نحدد القطع» (مش «الطرد فاضي»)، والواجهة بتطلب إقرار صريح قبل الإكمال.
-async function fetchOrderItems(env, token, orderGid, machine) {
+async function fetchOrderItems(env, token, orderGid, machine, costLog = null) {
   const data = await shopifyGQL(env, token,
     machine === 's2' ? ORDER_ITEMS_S2_QUERY : ORDER_ITEMS_S1_QUERY, { id: orderGid },
-    machine === 's2' ? 'orderItemsS2' : 'orderItemsS1');
+    machine === 's2' ? 'orderItemsS2' : 'orderItemsS1', costLog);
   const o = data.data?.order;
   if (!o) throw new Error('orderItems: الأوردر مارجعش من شوبيفاي');
   const map = new Map();
@@ -1657,7 +1657,8 @@ async function handleOrderItems(env, request) {
 
   assertEnv(env, 'shopify');
   const token = await getAccessToken(env);
-  const { order, reason } = await resolveOrder(env, token, code);
+  const costLog = [];   // قياس التكلفة الفعلية (actualQueryCost) لكل استعلام — للقياس بس
+  const { order, reason } = await resolveOrder(env, token, code, costLog);
 
   if (!order) {
     const logged = await safeLog(env, {
@@ -1684,9 +1685,11 @@ async function handleOrderItems(env, request) {
     return json({ ok: true, result, code: v.code, message: v.message, order, machine: v.machine, ...logged }, 200, request);
   }
 
-  const { items, cycleKey, itemsSource } = await fetchOrderItems(env, token, order.orderGid, v.machine);
+  const { items, cycleKey, itemsSource } = await fetchOrderItems(env, token, order.orderGid, v.machine, costLog);
   return json({ ok: true, result: 'items', order, machine: v.machine, warnings: v.warnings || [],
-    items, cycleKey, itemsSource, itemsUnknown: items.length === 0 }, 200, request);
+    items, cycleKey, itemsSource, itemsUnknown: items.length === 0,
+    queryCost: { calls: costLog.length, requested: costLog.reduce((t, c) => t + (c.requested || 0), 0),
+      actual: costLog.reduce((t, c) => t + (c.actual || 0), 0), detail: costLog } }, 200, request);
 }
 
 // 409 = «مفيش كتابة حصلت — راجع وأعد». `error` بيتملّى من `message` عشان أي مستهلك
