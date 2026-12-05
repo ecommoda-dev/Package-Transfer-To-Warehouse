@@ -78,7 +78,7 @@
 //    — صفر قيمة `type` جديدة، فـRule 7 مالهاش نطاق جديد هنا.
 const TOOL_NAME      = 'metafields_change';
 const SOURCE_TOOL    = 'package_transfer_to_warehouse';
-const WORKER_VERSION = '1.14.0';
+const WORKER_VERSION = '1.14.1';
 
 // ══════════════════════════════════════════════════════════════
 // §CONSTANTS
@@ -458,7 +458,17 @@ function logParamsFrom(url, tool, sourceTool) {
 //    App، وفشل ٤٢٩ لحظي عابر (زحمة) كان بيتحوّل فورًا لفشل كامل بدل ما يتعافى.
 //    ⚠️ **مش بديل عن §٨① (تفريق التوقيت في `index.html`)** — ده تصحيح عام
 //    للستاك كله، والاتنين مع بعض هما اللي بيقللوا التزامن الفعلي.
+// كاش قصير للتوكن في ذاكرة الـ isolate — بدل نداء OAuth لكل أوردر (مهم في «إضافة الكل»).
+// التوكن بيعيش ٢٤ ساعة عند شوبيفاي، والكاش ١٠ دقايق بس. لو شوبيفاي رجّعت 401 بيتمسح (شوف shopifyGQL).
+const TOKEN_TTL_MS = 10 * 60 * 1000;
+let _tokenCache = null;   // { token, at }
 async function getAccessToken(env) {
+  if (_tokenCache && Date.now() - _tokenCache.at < TOKEN_TTL_MS) return _tokenCache.token;
+  const token = await fetchAccessToken(env);
+  _tokenCache = { token, at: Date.now() };
+  return token;
+}
+async function fetchAccessToken(env) {
   const MAX_ATTEMPTS = 3;
   let lastErr = null;
 
@@ -537,6 +547,7 @@ async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify',
     }
 
     if (!resp.ok) {
+      if (resp.status === 401) _tokenCache = null;   // التوكن اتبطل — الطلب الجاي ياخد توكن جديد
       const retriable = resp.status === 429 || resp.status >= 500;
       lastErr = new Error(`${opName}: شوبيفاي ردّت HTTP ${resp.status} — ${text.slice(0, 180)}`);
       if (retriable && attempt < MAX_ATTEMPTS) { await new Promise(r => setTimeout(r, 700 * attempt)); continue; }
@@ -1112,17 +1123,18 @@ const ORDER_BY_NAME_QUERY = `query OrderByName($q: String!) { orders(first: 5, q
 // ⚠️ والبحث بالاسم **بحث مش قراءة** (`shopify-graphql-helper`): `name:#5362`
 //    بيطابق `#53621` كمان. المطابقة التامة على الاسم الراجع **إلزامية** —
 //    من غيرها الأداة بتكتب `Warehouse` على **أوردر تاني**.
-async function resolveOrder(env, token, code, costLog = null) {
+// withItems=true: بيجيب قطع الطرد في نفس القراءة (بيرجّع `node` الخام جنب `order`).
+async function resolveOrder(env, token, code, costLog = null, withItems = false) {
   const raw    = String(code || '').trim();
   const digits = raw.replace(/\D/g, '');
   if (!digits) return { order: null, reason: 'الباركود ما فيهوش أرقام — اسكنه تاني' };
 
   if (digits.length >= 10) {
-    const data = await shopifyGQL(env, token, ORDER_BY_ID_QUERY,
-      { id: `gid://shopify/Order/${digits}` }, 'orderById', costLog);
+    const data = await shopifyGQL(env, token, withItems ? ORDER_WITH_ITEMS_QUERY : ORDER_BY_ID_QUERY,
+      { id: `gid://shopify/Order/${digits}` }, withItems ? 'orderWithItems' : 'orderById', costLog);
     const node = data.data?.order;
     if (!node) return { order: null, reason: `مفيش أوردر على شوبيفاي بالرقم ${digits}` };
-    return { order: shapeOrder(node) };
+    return { order: shapeOrder(node), node };
   }
 
   const wanted = `#${digits}`;
@@ -1135,7 +1147,13 @@ async function resolveOrder(env, token, code, costLog = null) {
       ? `الأوردر ${wanted} مش موجود — البحث رجّع ${nodes.length} أوردر تاني، ومحدش منهم مطابق`
       : `الأوردر ${wanted} مش موجود على شوبيفاي` };
   }
-  return { order: shapeOrder(hit) };
+  if (withItems) {   // البحث بالاسم خفيف، وبعد ما نلاقي الأوردر نقراه بالـ ID ومعاه القطع
+    const full = await shopifyGQL(env, token, ORDER_WITH_ITEMS_QUERY, { id: hit.id }, 'orderWithItems', costLog);
+    const node = full.data?.order;
+    if (!node) return { order: null, reason: `الأوردر ${wanted} مارجعش من شوبيفاي` };
+    return { order: shapeOrder(node), node };
+  }
+  return { order: shapeOrder(hit), node: hit };
 }
 
 // ─── §SCAN::evaluate — الحكم، وهو **المرجع** ───
@@ -1548,36 +1566,25 @@ const LEDGER_SRC_ORDER    = 'order_return';
 const LEDGER_LIST_MAX     = 2000;                 // حارس — القايمة المستنية عشرات مش آلاف
 const CANCEL_REFUND_WINDOW_MS = 10 * 60 * 1000;   // سجل الإلغاء بيتعمل قبل cancelledAt بثانية-اتنين (مقيس)
 
-// ⚠️ **استعلامين منفصلين بالماكينة مش واحد** — `returns` محتاجة صلاحية
-//    `read_returns`. لو اتجمعوا في استعلام واحد، غياب الصلاحية كان هيوقّع
-//    استلام S1 كمان (اللي مالوش أي علاقة بالمرتجعات).
-const ORDER_ITEMS_S1_QUERY = `
-query OrderItemsS1($id: ID!) {
-  order(id: $id) {
-    id
-    cancelledAt
-    lineItems(first: 50) { nodes { id sku name currentQuantity image { url } variant { id barcode image { url } } } }
-    refunds {
-      createdAt
-      refundLineItems(first: 50) { nodes { quantity lineItem { id sku name image { url } variant { id barcode image { url } } } } }
-    }
+// استعلام واحد بيجيب الأوردر وقطعه مع بعض (S1 و S2 في نفس الطلب).
+// لو صلاحية `read_returns` ناقصة الاستعلام هيفشل بخطأ واضح — `?action=diag` بيقول، وبنصلّح الصلاحية.
+const ORDER_ITEMS_FIELDS = `
+  lineItems(first: 50) { nodes { id sku name currentQuantity image { url } variant { id barcode image { url } } } }
+  refunds {
+    createdAt
+    refundLineItems(first: 50) { nodes { quantity lineItem { id sku name image { url } variant { id barcode image { url } } } } }
   }
-}`;
-const ORDER_ITEMS_S2_QUERY = `
-query OrderItemsS2($id: ID!) {
-  order(id: $id) {
-    id
-    returns(first: 10) {
-      pageInfo { hasNextPage }
-      nodes {
-        id status createdAt
-        returnLineItems(first: 50) {
-          nodes { quantity ... on ReturnLineItem { fulfillmentLineItem { lineItem { id sku name image { url } variant { id barcode image { url } } } } } }
-        }
+  returns(first: 10) {
+    pageInfo { hasNextPage }
+    nodes {
+      id status createdAt
+      returnLineItems(first: 50) {
+        nodes { quantity ... on ReturnLineItem { fulfillmentLineItem { lineItem { id sku name image { url } variant { id barcode image { url } } } } } }
       }
     }
   }
-}`;
+`;
+const ORDER_WITH_ITEMS_QUERY = `query OrderWithItems($id: ID!) { order(id: $id) { ${ORDER_FIELDS} ${ORDER_ITEMS_FIELDS} } }`;
 
 function addItem(map, li, qty) {
   if (!li?.id || !(qty > 0)) return;
@@ -1588,14 +1595,10 @@ function addItem(map, li, qty) {
                    imageUrl: li.image?.url || li.variant?.image?.url || null, qty });
 }
 
-// ─── §RECEIVE::fetchOrderItems — قطع الطرد الفعلية حسب الماكينة ───
+// ─── §RECEIVE::itemsFromNode — قطع الطرد الفعلية حسب الماكينة (من الأوردر اللي اتقرا خلاص) ───
 // بيرجّع { items, cycleKey, itemsSource } — و`items = []` معناه «ما قدرناش
 // نحدد القطع» (مش «الطرد فاضي»)، والواجهة بتطلب إقرار صريح قبل الإكمال.
-async function fetchOrderItems(env, token, orderGid, machine, costLog = null) {
-  const data = await shopifyGQL(env, token,
-    machine === 's2' ? ORDER_ITEMS_S2_QUERY : ORDER_ITEMS_S1_QUERY, { id: orderGid },
-    machine === 's2' ? 'orderItemsS2' : 'orderItemsS1', costLog);
-  const o = data.data?.order;
+function itemsFromNode(o, machine) {
   if (!o) throw new Error('orderItems: الأوردر مارجعش من شوبيفاي');
   const map = new Map();
 
@@ -1658,7 +1661,7 @@ async function handleOrderItems(env, request) {
   assertEnv(env, 'shopify');
   const token = await getAccessToken(env);
   const costLog = [];   // قياس التكلفة الفعلية (actualQueryCost) لكل استعلام — للقياس بس
-  const { order, reason } = await resolveOrder(env, token, code, costLog);
+  const { order, node, reason } = await resolveOrder(env, token, code, costLog, true);
 
   if (!order) {
     const logged = await safeLog(env, {
@@ -1685,7 +1688,7 @@ async function handleOrderItems(env, request) {
     return json({ ok: true, result, code: v.code, message: v.message, order, machine: v.machine, ...logged }, 200, request);
   }
 
-  const { items, cycleKey, itemsSource } = await fetchOrderItems(env, token, order.orderGid, v.machine, costLog);
+  const { items, cycleKey, itemsSource } = itemsFromNode(node, v.machine);
   return json({ ok: true, result: 'items', order, machine: v.machine, warnings: v.warnings || [],
     items, cycleKey, itemsSource, itemsUnknown: items.length === 0,
     queryCost: { calls: costLog.length, requested: costLog.reduce((t, c) => t + (c.requested || 0), 0),
@@ -1719,7 +1722,7 @@ async function handleReceiveOrder(env, request) {
 
   assertEnv(env, 'shopify');
   const token = await getAccessToken(env);
-  const { order, reason } = await resolveOrder(env, token, code);
+  const { order, node, reason } = await resolveOrder(env, token, code, null, true);
   if (!order) return conflict409(request, { ok: false, result: 'rejected', code: 'not_found', message: reason });
 
   const v = evaluate(order);
@@ -1733,7 +1736,7 @@ async function handleReceiveOrder(env, request) {
   if (v.level === 'warn' && !ack)
     return conflict409(request, { ok: false, result: 'needs_ack', code: v.code, message: v.message, warnings: v.warnings || [] });
 
-  const { items, cycleKey, itemsSource } = await fetchOrderItems(env, token, order.orderGid, v.machine);
+  const { items, cycleKey, itemsSource } = itemsFromNode(node, v.machine);
   const units = expandUnits(items);
   const scannedMap = new Map();
   for (const s of scanned) {
