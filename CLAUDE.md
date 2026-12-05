@@ -2,13 +2,13 @@
 
 # مرتجعات + لواغي المكتب — Package Transfer To Warehouse (`Package-Transfer-To-Warehouse`)
 
-![version](https://img.shields.io/badge/worker-v1.14.2-blue)
+![version](https://img.shields.io/badge/worker-v1.15.0-blue)
 
 **بتعمل إيه:** بتسجّل رجوع الطرد **للمخزن**. الموظف بيسكن باركود الأوردر
 المرتجع أو الملغي، والأداة بتكتب `custom.package_whereabouts_s1` (أو `_s2`
 لدورة الاستبدال/الاسترجاع) بقيمة **`Warehouse`**.
 **مين بيستخدمها:** المخزن
-**الإصدار:** `1.14.0` (`WORKER_VERSION` في `index.js`)
+**الإصدار:** `1.15.0` (`WORKER_VERSION` في `index.js`)
 
 > 🔴 **الريبو ده Worker وبس — مفيش واجهة هنا ومفيش نسخة مستقلة** (نفس قرار
 > `Package-Transfer-To-Office` بالحرف). الواجهة الوحيدة هي
@@ -54,6 +54,31 @@
 - ⚠️ `order_items` (قراءة بحتة) **ما اتغيّرش** في مسار `already` — مفيش شيل تاج من قراءة.
 - ✅ صفر قيمة `type` جديدة — `check-log-values.mjs` ✅. `readCycleTypes` اتجرّبت على ٤ حالات (استبدال · مرتجع+Edit ⇒ EXCHANGE+`TYPE_CONFLICT` · بلا دفتر ⇒ `NO_AGREEMENT` · مقصوص). ⚠️ **ما اتجرّبش على شوبيفاي الحقيقي** — `agreements` بـ`sales(first:50)` تكلفتها مقيسة في المهارة بس (≈129 للأوردر).
 - 🟡 **مفتوح:** `Pending Edit` خارج تاب «أوردرات معدّلة» (المهارة بتجيز `Ready → Pending Edit`) — قرار منفصل.
+
+## 🧮 v1.15.0 — `get_office_pieces`: «قطع في المكتب» لصفحة الجرد (قرار أحمد 05-12-2026)
+
+> 🔴 **Promote مطلوب للميزة بس.** قراءة بحتة: صفر كتابة على شوبيفاي وصفر صف D1 وصفر `type` جديد. `warehouse.min` في الهب **ما اترفعش** (Standards #29): على Worker أقدم صفحة الجرد بتقول «محتاج Worker المرتجعات v1.15.0» وباقي الجرد شغّال.
+
+**المشكلة:** الجرد بيحسب «المتوقع على الرف» = `available + committed − packed`. لما أوردر يتلغي/يترجّع شوبيفاي بترجّع القطعة لـ Available فورًا (refund `restockType`) والطرد لسه في المكتب — فالرقم أعلى من الرف، والموظف يشوف «عجز» وهمي ويعدّل المخزون غلط، وبعدين لما الطرد يوصل يطلع «زيادة» وهمية (أداة الاستلام بتكتب العهدة بس ومابتلمسش المخزون).
+
+**الـ endpoint:** `GET ?action=get_office_pieces[&refresh=1]` → `{ ok, at, byVariant, unmatched, counts, partial, failedOrders, truncated, warnings, queryCost, cached }`.
+`byVariant[variantGid] = { sku, delta, inOffice, addBack, missing, unknownQty, lines[] }` — `delta` = تصحيح «المتوقع» (سالب = قطع في المكتب، موجب = قطع على الرف المعادلة بتحسبها بعيدة). **الواجهة بتعرض `expected + delta` كرقم تاني — الرقم الرسمي ما بيتغيّرش.**
+
+| المصدر | الشرط | `delta` |
+|---|---|---|
+| ملغي S1 | تاج `in_OFFICE_S1` + `Cancelled`/`cancelledAt` + عهدة `Office` | `−min(refund, الصندوق)` لكل سطر — refund في حدود ١٠ دقايق من `cancelledAt` (نفس `itemsFromNode`) |
+| مرتجع S2 | تاج `in_OFFICE_S2` + `status_2_r_e = Returned` + عهدة `Office` | `−refund` (`restockType` CANCEL/RETURN/LEGACY_RESTOCK) بعد إنشاء أحدث Return مش ملغي |
+| تسليم جزئي | الدفتر `pending` ومصدر `partial_delivery` | `−عدد السطور` |
+| معدّل | تاج + `Confirmed`/`Confirmed + Edit`/`Confirmed + EXCHANGE` + مغلّف + `Office` | **`C − B`**: B كمية الصندوق (آخر صف `packed` في D1 — `extra.fingerprint`) · C الحالي `unfulfilledQuantity`. شيل (CS `restock:true`) → سالب · إضافة → موجب · **اللي اتشال بأداة الحذف (`restock:false` — صف `remove_item` بعد وقت التغليف) → صفر** |
+| ناقصة | الدفتر `missing` | **صفر** — عجز حقيقي، معلومة بس |
+
+- 🔴 **الـ refund لكل سطر** مش للأوردر كله (مقيس `#67195`: ٢ من ٥ سطور). والخصم `min(refund, الصندوق)`: قطعة اتضافت بعد التغليف مش في الصندوق = على الرف.
+- 🔴 **المجهول = تنبيه بلا رقم** (`unknown: true` + `delta: 0`): مفيش لقطة صندوق (أوردرات قبل 18-05-2026) · SKU مش مطابق · سطر مش مربوط بـ variant · refund/بنود/دورات مقصوصة · مرتجع S1 بلا إلغاء. ⛔ ممنوع «رقم دقيق شكلاً» على داتا ناقصة.
+- ⚠️ `restock` مش بيتسجّل في شوبيفاي بشكل مقروء — التفريق بين CS (`true`) وأداة الحذف (`false`) من صف D1 (`order_item_remover`/`remove_item`). **أثر `restock:true/false` على Available اتبنى على كلام أحمد — لسه محتاج تأكيد في التجربة المضبوطة** (تعديل أوردر تجريبي بالاتنين وقراءة الأرقام).
+- ⚠️ **التاج مسرّع للبحث بس:** طرد عهدته `Office` والتاج ناقص مش هيظهر هنا (`check_office_tags` هو الفحص). `counts.mismatches` = تاج بلا عهدة `Office`.
+- ⚠️ **التكلفة:** الطابور نفسه (`QUEUE_QUERY` صفحة ٥٠ — مقيس) + تفاصيل البنود/الـ refunds بدفعات ٣ أوردرات وتزامن ٢ (`PIECES_DETAIL_CHUNK`) — `lineItems`/`refundLineItems` بـ`first:30`. كاش ٦٠ ث في الـ isolate (best-effort)، و`scan`/`receive_order`/`receive_item` بيمسحوه. لو ظهر `THROTTLED` قلّل التزامن. `queryCost` في الرد للقياس.
+- `returnedMachineOf`/`editedMachineOf` اتفصلوا من `split*Queue` — **مصدر واحد للماكينة** للطابور و§PIECES.
+- ✅ `tests/office-pieces.test.mjs` (٣٠ بند · شوبيفاي وهمية + SQLite حقيقي): `node --no-warnings tests/office-pieces.test.mjs`. اتجرّب إنه **بيفشل** لو اتشالت `min` أو اتعكس اتجاه `C − B`. ⚠️ **ما اتجرّبش على شوبيفاي/D1 الحقيقيين** — استعلام التفاصيل اتفحص قراءة على `#67195` و`#68399`.
 
 ## 🏷️ v1.13.0 — الطابور بتاج المكتب `in_OFFICE_S1` / `in_OFFICE_S2` (طلب أحمد 03-12-2026)
 
@@ -803,6 +828,8 @@ const STEP2_MAX_IDS   = 3000;  // حارس دفاعي على عدد المرشّ
 **شبكة الأمان (تقرير دوري) للنافذة المتحرّكة الجديدة — راجع «مسائل مفتوحة»**
 
 ---
+
+آخر تحديث: 05-12-2026 — `1.15.0` (🧮 `get_office_pieces` — قطع المكتب لصفحة الجرد · قراءة بحتة · Promote للميزة بس)
 
 آخر تحديث: 03-12-2026 — `1.13.0` (🏷️ الطابور بتاج المكتب `in_OFFICE_S1/S2` · `removeOfficeTag` · `mismatches` · `check_office_tags` · النافذة المتحرّكة والتمريرتين اتشالوا — Promote حاجز · ترتيب النشر: أداة المكتب ← Backfill ← Promote)
 
