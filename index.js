@@ -6,6 +6,14 @@
 // skills: worker-builder v3.10.0 · constants v3.1.0 · order-lifecycle v1.8.0
 //         · shopify-graphql-helper v1.1.0 · html-builder v6.6.0 — 22-10-2026
 //
+// 🔴 **v1.15.0 (05-12-2026 · طلب أحمد) — `get_office_pieces` (قراءة بحتة · §PIECES):** «قطع في المكتب» لصفحة الجرد.
+//    الجرد بيحسب «المتوقع على الرف» بافتراض إن أي قطعة رجعت لـ Available على الرف؛ الواقع إن القطعة من أوردر ملغي/مرتجع/
+//    تسليم جزئي لسه في المكتب. الـ endpoint بيرجّع وقائع خام لكل variant + `delta` (تصحيح المتوقع)، والواجهة بتعرضه كتنبيه
+//    ورقم تاني — **الرقم الرسمي ما بيتغيّرش**. مصادره: refund (`restockType` لكل سطر) · الدفتر (`pending` تسليم جزئي) ·
+//    معدّل = C − B (لقطة الصندوق من D1 `pack_checker` مقابل الحالي لايف، واللي اتشال بأداة الحذف `restock:false` مستثنى).
+//    كاش ٦٠ ث + `?refresh=1`. ⚠️ `returnedMachineOf`/`editedMachineOf` اتفصلوا من `split*Queue` (مصدر واحد للماكينة).
+//    ⚠️ ما اتجرّبش على شوبيفاي/D1 الحقيقيين (الاختبار harness وهمي + استعلام التفاصيل اتفحص قراءة على #67195 و#68399).
+//
 // 🔴 **v1.13.0 (03-12-2026 · طلب أحمد) — الطابور بقى بالتاج: `in_OFFICE_S1` / `in_OFFICE_S2`:**
 //    الاستعلام القديم كان بيمسح ~١٨٬٥٠٠ أوردر (آخر ٢٥٠ يوم · أطول سلسلة ٤٩ صفحة ورا بعض) عشان يطلّع ~٥٠ —
 //    لأن `package_whereabouts` مش Admin filterable (٥ سلوتات للأوردرات ومشغولة). دلوقتي كل طرد عهدته `Office`
@@ -78,7 +86,7 @@
 //    — صفر قيمة `type` جديدة، فـRule 7 مالهاش نطاق جديد هنا.
 const TOOL_NAME      = 'metafields_change';
 const SOURCE_TOOL    = 'package_transfer_to_warehouse';
-const WORKER_VERSION = '1.14.2';
+const WORKER_VERSION = '1.15.0';
 
 // ══════════════════════════════════════════════════════════════
 // §CONSTANTS
@@ -776,14 +784,22 @@ const byTimeThenId = (ta, tb, a, b) => String(ta).localeCompare(String(tb)) || (
 //    للبحث بس. أوردر ماكينته عليها تاج المكتب والعهدة مش `Office` بيتشال من الطابور ويرجع في `mismatches`.
 //    ⚠️ لو تاج الماكينة **مش** موجود (الأوردر جه من تاج الماكينة التانية) بيتسيب بلا إنذار — نفس سلوك
 //    `mergeStep1` القديم.
+// 🔴 مصدر واحد لاختيار الماكينة — الطابور و`get_office_pieces` (§PIECES) بيعدّوا منه (درس R1).
+function returnedMachineOf(n) {
+  const s1 = n.s1?.value || '', s2 = n.s2?.value || '';
+  return (S1_ELIGIBLE.has(s1) || n.cancelledAt) ? 's1' : (S2_ELIGIBLE.has(s2) ? 's2' : null);
+}
+function editedMachineOf(n) {
+  const s1 = n.s1?.value || '', s2 = n.s2?.value || '';
+  return S1_EDITED.has(s1) ? 's1' : (S2_EDITED.has(s2) ? 's2' : null);
+}
 function splitReturnedQueue(nodes) {
   const seen = new Set(), rows = [], mismatches = [];
   for (const n of nodes) {
     const id = n.legacyResourceId;
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    const s1 = n.s1?.value || '', s2 = n.s2?.value || '';
-    const machine = (S1_ELIGIBLE.has(s1) || n.cancelledAt) ? 's1' : (S2_ELIGIBLE.has(s2) ? 's2' : null);
+    const machine = returnedMachineOf(n);
     if (!machine) continue;
     const wa = machine === 's1' ? n.w1?.value : n.w2?.value;
     if (wa === WA_VALUES.OFFICE) { rows.push(shapeOrder(n)); continue; }
@@ -849,8 +865,7 @@ function splitEditedQueue(nodes) {
     if (!id || seen.has(id)) continue;
     seen.add(id);
     if (n.cancelledAt) continue;
-    const s1 = n.s1?.value || '', s2 = n.s2?.value || '';
-    const machine = S1_EDITED.has(s1) ? 's1' : (S2_EDITED.has(s2) ? 's2' : null);
+    const machine = editedMachineOf(n);
     if (!machine) continue;
     const wa = machine === 's1' ? n.w1?.value : n.w2?.value;
     if (wa !== WA_VALUES.OFFICE) {
@@ -1357,6 +1372,7 @@ async function handleScan(env, request) {
   try {
     wrote = await writeWhereabouts(env, token, order.orderGid, v.machine);
   } catch (e) { error = e.message; }
+  invalidatePiecesCache();   // v1.15.0 — قطع المكتب اتغيّرت (§PIECES)
 
   // 🔴 v1.13.0 — شيل تاج المكتب بعد نجاح الكتابة (§SCAN::removeOfficeTag). فشله warning مش error.
   const warnings = [...(v.warnings || [])];
@@ -1666,6 +1682,7 @@ async function handleReceiveOrder(env, request) {
   let wrote = null, error = null;
   try { wrote = await writeWhereabouts(env, token, order.orderGid, v.machine); }
   catch (e) { error = e.message; }
+  invalidatePiecesCache();   // v1.15.0 (§PIECES)
 
   // ② الدفتر — بعد نجاح الكتابة بس
   const warnings = [...(v.warnings || [])];
@@ -1844,6 +1861,7 @@ async function handleReceiveItem(env, request) {
         WHERE id = ? AND status IN ('pending', 'missing')`)
         .bind(now, employee, mode, row.id).run();
       if ((up?.meta?.changes || 0) === 1) {
+        invalidatePiecesCache();   // v1.15.0 (§PIECES)
         // ✅ الأثر في السجل — بعد القفل الفعلي بس. `value_before/after` فاضيين
         //    عن قصد: القطعة السايبة **مابتكتبش عهدة الطرد** (دي في `receive_order`).
         const logged = await safeLog(env, {
@@ -1874,6 +1892,415 @@ async function handleReceiveItem(env, request) {
   } catch (e) {
     return json({ ok: false, error: ledgerMissingMsg(e) }, 500, request);
   }
+}
+
+// ══════════════════════════════════════════════════════════════
+// §PIECES — «قطع في المكتب» لصفحة الجرد (v1.15.0 · قرار أحمد 05-12-2026) — قراءة بحتة
+// ══════════════════════════════════════════════════════════════
+// 🔴 **الغرض:** «المتوقع على الرف» في الجرد (`available + committed − packed`) بيفترض إن أي قطعة رجعت لـ Available
+//    موجودة على الرف. الواقع: لما أوردر يتلغي/يترجّع شوبيفاي بترجّع القطعة فورًا (refund `restockType`) والطرد لسه
+//    في المكتب — فالرقم الرسمي بيطلع أعلى من الرف، والموظف يشوف «عجز» وهمي ويعدّل المخزون غلط.
+//    الـ endpoint ده بيرجّع **وقائع خام** لكل variant: كام قطعة في المكتب ومين السبب، و`delta` = تصحيح «المتوقع».
+//    الواجهة (`Inventory-Audit-Updater.html`) بتعرض التنبيه ورقم تاني «بعد استبعاد المكتب» — **الرقم الرسمي ما بيتغيّرش**.
+//
+// 🔴 **المصادر (كلها قراءة):**
+//    ① ملغي/مرتجع (S1 `Cancelled`/`Returned`+إلغاء · S2 `Returned`) + تاج المكتب + عهدة `Office`:
+//       الكمية = سطور الـ refund اللي `restockType` بتاعها CANCEL/RETURN/LEGACY_RESTOCK (**لكل سطر**، مش للأوردر كله —
+//       مقيس حيًا `#67195`: ٢ من ٥ سطور). S1: refund في حدود ١٠ دقايق من `cancelledAt` (نفس `itemsFromNode` — بيستبعد
+//       refund التسليم الجزئي الأقدم). S2: refund بعد إنشاء أحدث Return مش ملغي.
+//       الخصم = `min(refund, كمية الصندوق)` لو لقطة التغليف موجودة (قطعة اتضافت بعد التغليف مش في الصندوق = على الرف).
+//    ② تسليم جزئي: سطور الدفتر `warehouse_return_items` بحالة `pending` ومصدر `partial_delivery` (refund CANCEL اتعمل وقت
+//       الإزالة — مقيس `#68273`). الخصم = عدد السطور.
+//    ③ معدّل (Confirmed · Confirmed + Edit · Confirmed + EXCHANGE) + تاج المكتب + مغلّف: **التصحيح = C − B** لكل صنف
+//       (B كمية الصندوق من آخر صف `packed` في D1 · C الكمية الحالية `unfulfilledQuantity`). C<B (قطعة اتشالت): القطعة في
+//       الصندوق ورجعت Available → خصم، **إلا** اللي اتشال بأداة الحذف (`restock:false` — صف `remove_item` في D1 بعد وقت
+//       التغليف). C>B (قطعة اتضافت): على الرف بس المعادلة بتحسبها «مغلّفة» → إضافة. (خدمة العملاء `restock:true` دايمًا — أحمد.)
+//    ④ قطعة ناقصة (`missing` في الدفتر): **مابتتخصمش** (عجز حقيقي) — معلومة بس عشان العجز مايبقاش لغز.
+//
+// ⚠️ **أي حاجة مش معروفة = تنبيه بس بلا رقم** (`delta: 0` + `unknown: true`): مفيش لقطة صندوق (قبل 18-05-2026) ·
+//    SKU مش مطابق · قطعة غير مربوطة بـ variant · أوردر فشل جلبه. ⛔ ممنوع «رقم دقيق شكلاً» على داتا ناقصة.
+// ⚠️ **التاج مسرّع للبحث بس**: طرد عهدته `Office` والتاج ناقص مش هيظهر هنا (الفحص الوحيد `check_office_tags`).
+// ⚠️ كاش ٦٠ ثانية في ذاكرة الـ isolate + `?refresh=1` يتخطّاه، والكتابات (`scan`/`receive_order`/`receive_item`) بتمسحه.
+const PIECES_CACHE_TTL_MS       = 60 * 1000;
+const PIECES_DETAIL_CHUNK       = 3;    // أوردرات لكل `nodes(ids:)` — lineItems+refunds+returns تقيلة (سقف التكلفة ١٠٠٠)
+const PIECES_DETAIL_CONCURRENCY = 2;
+const PIECES_IN_CHUNK           = 40;   // حد مُدخلات D1 (٢٠٠ كحد أقصى) — بنقسّم قوايم IN
+const RESTOCK_TYPES = new Set(['CANCEL', 'RETURN', 'LEGACY_RESTOCK']);
+const S2_RETURN_DEAD = new Set(['CANCELED', 'DECLINED']);
+let _piecesCache = null;   // { at, data }
+function invalidatePiecesCache() { _piecesCache = null; }
+
+const PIECES_DETAIL_QUERY = `
+query OfficePiecesDetail($ids: [ID!]!, $wr: Boolean!, $wret: Boolean!) {
+  nodes(ids: $ids) {
+    ... on Order {
+      id legacyResourceId name
+      lineItems(first: 30) {
+        pageInfo { hasNextPage }
+        nodes { id sku quantity currentQuantity unfulfilledQuantity variant { id } }
+      }
+      refunds @include(if: $wr) {
+        createdAt
+        refundLineItems(first: 30) {
+          pageInfo { hasNextPage }
+          nodes { quantity restockType lineItem { id sku } }
+        }
+      }
+      returns(first: 3) @include(if: $wret) {
+        pageInfo { hasNextPage }
+        nodes {
+          id status createdAt
+          returnLineItems(first: 10) {
+            nodes { ... on ReturnLineItem { quantity fulfillmentLineItem { lineItem { id } } } }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+const normSku = s => String(s || '').trim().toLowerCase();
+
+// ─── §PIECES::box — محتوى الصندوق من آخر صف `packed` (بصمة `sku:qty`) ───
+// الصف بيتكتب في `Orders-Packing-Checker` (`extra.fingerprint` = JSON نصّي لمصفوفة «sku:qty» lowercase).
+function parseFingerprint(extra) {
+  let e = extra;
+  if (typeof e === 'string') { try { e = JSON.parse(e); } catch { return null; } }
+  const fp = e?.fingerprint;
+  if (typeof fp !== 'string' || !fp) return null;
+  let arr; try { arr = JSON.parse(fp); } catch { return null; }
+  if (!Array.isArray(arr)) return null;
+  const map = new Map();
+  for (const it of arr) {
+    const str = String(it); const i = str.lastIndexOf(':');
+    if (i <= 0) return null;                              // شكل مش مفهوم → «معرفناش» مش بصمة كاذبة
+    const sku = normSku(str.slice(0, i)), qty = parseInt(str.slice(i + 1), 10);
+    if (!sku || !Number.isFinite(qty)) return null;
+    map.set(sku, (map.get(sku) || 0) + qty);
+  }
+  return map;
+}
+// rows مرتّبة بالأحدث أولًا. المفتاح (اسم الأوردر + المرحلة) — الصف اللي مالوش `stage` (قبل v2.0.0) = S1.
+function latestBoxes(rows) {
+  const out = new Map();
+  for (const r of rows || []) {
+    let e = r.extra; if (typeof e === 'string') { try { e = JSON.parse(e); } catch { e = null; } }
+    const stage = e?.stage === 'S2' ? 'S2' : 'S1';
+    const key = `${r.order_name}|${stage}`;
+    if (out.has(key)) continue;
+    out.set(key, { box: parseFingerprint(e), at: r.timestamp || null });
+  }
+  return out;
+}
+
+// ─── §PIECES::lines — حساب سطور الأوردر الواحد (دوال صافية — الاختبار عليها مباشرة) ───
+function pieceLine(node, machine, extra) {
+  return {
+    orderId: node.legacyResourceId || String(node.id || '').split('/').pop(), orderName: node.name,
+    machine: machineLabel(machine), whereabouts: WA_VALUES.OFFICE,
+    sku: null, variantId: null, qty: 0, delta: 0, since: null, unknown: false, note: null, ...extra,
+  };
+}
+function lineIndex(node) {
+  const byId = new Map(), bySku = new Map();
+  for (const li of (node.lineItems?.nodes || [])) {
+    byId.set(li.id, li);
+    const k = normSku(li.sku); if (k && !bySku.has(k)) bySku.set(k, li);
+  }
+  return { byId, bySku };
+}
+const unknownLine = (node, machine, kind, note) => pieceLine(node, machine, { kind, unknown: true, note });
+
+// ① ملغي/مرتجع — S1 (إلغاء + refund في حدود ١٠ دقايق)
+function returnedLinesS1(node, box) {
+  if (!node.cancelledAt) return [unknownLine(node, 's1', 'cancelled', 'الأوردر مرتجع بدون إلغاء على شوبيفاي — مش بنحسب قطعه')];
+  const at = Date.parse(node.cancelledAt);
+  const { byId } = lineIndex(node);
+  const restocked = new Map(), sinceBy = new Map();
+  let truncated = false;
+  for (const rf of (node.refunds || [])) {
+    const t = Date.parse(rf.createdAt);
+    if (!Number.isFinite(t) || Math.abs(t - at) > CANCEL_REFUND_WINDOW_MS) continue;
+    if (rf.refundLineItems?.pageInfo?.hasNextPage) truncated = true;
+    for (const n of (rf.refundLineItems?.nodes || [])) {
+      if (!RESTOCK_TYPES.has(n.restockType) || !(n.quantity > 0) || !n.lineItem?.id) continue;
+      restocked.set(n.lineItem.id, (restocked.get(n.lineItem.id) || 0) + n.quantity);
+      if (!sinceBy.has(n.lineItem.id)) sinceBy.set(n.lineItem.id, rf.createdAt);
+    }
+  }
+  if (truncated) return [unknownLine(node, 's1', 'cancelled', 'سطور الـ refund أكتر من المعروض — الرقم مش مؤكد')];
+  const out = [];
+  for (const [lineId, r] of restocked) {
+    const li = byId.get(lineId);
+    const sku = li?.sku || null;
+    if (!li || !li.variant?.id) { out.push(pieceLine(node, 's1', { kind: 'cancelled', sku, qty: r, unknown: true, note: 'سطر مش مربوط بـ variant' })); continue; }
+    const inBox = box ? (box.get(normSku(li.sku)) || 0) : null;
+    const qty = inBox == null ? r : Math.min(r, inBox);
+    const note = inBox == null ? 'مفيش لقطة تغليف — الكمية من الـ refund' : (qty < r ? 'جزء من الـ refund مش في الصندوق (اتضاف بعد التغليف)' : null);
+    out.push(pieceLine(node, 's1', { kind: 'cancelled', sku, variantId: li.variant.id, qty, delta: -qty, since: sinceBy.get(lineId) || null, note }));
+  }
+  return out;
+}
+// ① مرتجع S2 — أحدث Return مش ملغي + refund بعده بنوع restock
+function returnedLinesS2(node) {
+  const rets = node.returns;
+  if (!rets) return [unknownLine(node, 's2', 'returned', 'بيانات المرتجع ناقصة')];
+  if (rets.pageInfo?.hasNextPage) return [unknownLine(node, 's2', 'returned', 'دورات المرتجع أكتر من المعروض — الرقم مش مؤكد')];
+  const live = (rets.nodes || []).filter(r => !S2_RETURN_DEAD.has(r.status))
+    .sort((a, b) => byTimeThenId(a.createdAt, b.createdAt, a, b));
+  const ret = live[live.length - 1];
+  if (!ret) return [unknownLine(node, 's2', 'returned', 'مفيش مرتجع فعّال على الأوردر')];
+  const from = Date.parse(ret.createdAt);
+  const { byId } = lineIndex(node);
+  const restocked = new Map(), sinceBy = new Map();
+  let truncated = false;
+  for (const rf of (node.refunds || [])) {
+    const t = Date.parse(rf.createdAt);
+    if (!Number.isFinite(t) || !Number.isFinite(from) || t < from) continue;
+    if (rf.refundLineItems?.pageInfo?.hasNextPage) truncated = true;
+    for (const n of (rf.refundLineItems?.nodes || [])) {
+      if (!RESTOCK_TYPES.has(n.restockType) || !(n.quantity > 0) || !n.lineItem?.id) continue;
+      restocked.set(n.lineItem.id, (restocked.get(n.lineItem.id) || 0) + n.quantity);
+      if (!sinceBy.has(n.lineItem.id)) sinceBy.set(n.lineItem.id, rf.createdAt);
+    }
+  }
+  if (truncated) return [unknownLine(node, 's2', 'returned', 'سطور الـ refund أكتر من المعروض — الرقم مش مؤكد')];
+  const out = [];
+  for (const [lineId, qty] of restocked) {
+    const li = byId.get(lineId);
+    if (!li || !li.variant?.id) { out.push(pieceLine(node, 's2', { kind: 'returned', sku: li?.sku || null, qty, unknown: true, note: 'سطر مش مربوط بـ variant' })); continue; }
+    out.push(pieceLine(node, 's2', { kind: 'returned', sku: li.sku || null, variantId: li.variant.id, qty, delta: -qty, since: sinceBy.get(lineId) || null }));
+  }
+  return out;
+}
+
+// ③ معدّل — التصحيح = C − B
+// removedBy: Map<sku, qty> — اللي اتشال بأداة الحذف بعد وقت التغليف (restock:false → مابيتخصمش)
+function editedLines(node, machine, boxRec, removedBy) {
+  const { bySku } = lineIndex(node);
+  const retIds = new Set();   // سطور المرتجع بتتستبعد من «الحالي» زي ما مسح الجرد بيعمل (S2)
+  for (const r of (node.returns?.nodes || []))
+    for (const rli of (r.returnLineItems?.nodes || []))
+      if (rli?.fulfillmentLineItem?.lineItem?.id && (rli.quantity || 0) > 0) retIds.add(rli.fulfillmentLineItem.lineItem.id);
+  const cur = new Map();
+  for (const li of (node.lineItems?.nodes || [])) {
+    if (retIds.has(li.id)) continue;
+    const k = normSku(li.sku); if (!k) continue;
+    cur.set(k, (cur.get(k) || 0) + (li.unfulfilledQuantity || 0));
+  }
+  const box = boxRec?.box || null;
+  if (!box) {   // مفيش لقطة صندوق → تنبيه بس (رقم من غير أساس = رقم كاذب)
+    return [...cur].filter(([, c]) => c > 0).map(([k, c]) => pieceLine(node, machine, {
+      kind: 'edited', sku: bySku.get(k)?.sku || k, variantId: bySku.get(k)?.variant?.id || null, qty: c, unknown: true,
+      note: 'الأوردر معدّل ومغلّف في المكتب — مفيش لقطة تغليف تقارن بيها' }));
+  }
+  if (node.lineItems?.pageInfo?.hasNextPage)
+    return [unknownLine(node, machine, 'edited', 'بنود الأوردر أكتر من المعروض — الرقم مش مؤكد')];
+  const out = [];
+  for (const k of new Set([...cur.keys(), ...box.keys()])) {
+    const B = box.get(k) || 0, C = cur.get(k) || 0;
+    if (B === C) continue;
+    const li = bySku.get(k);
+    const base = { sku: li?.sku || k, variantId: li?.variant?.id || null, since: boxRec.at || null };
+    if (!base.variantId) { out.push(pieceLine(node, machine, { ...base, kind: 'edited', qty: Math.abs(C - B), unknown: true, note: 'SKU مش مطابق لأي سطر في الأوردر' })); continue; }
+    if (C < B) {                                   // قطعة اتشالت والصندوق لسه فيه
+      const removed = B - C;
+      const viaTool = Math.min(removed, removedBy?.get(k) || 0);   // restock:false → ما رجعتش Available
+      const restocked = removed - viaTool;
+      if (restocked > 0) out.push(pieceLine(node, machine, { ...base, kind: 'edited_removed', qty: restocked, delta: -restocked,
+        note: viaTool ? `${viaTool} اتشالت بأداة الحذف (بدون استرجاع)` : null }));
+      else out.push(pieceLine(node, machine, { ...base, kind: 'edited_removed', qty: 0, delta: 0, note: 'اتشالت بأداة الحذف (بدون استرجاع) — الرقم مظبوط' }));
+    } else {                                       // قطعة اتضافت بعد التغليف — على الرف
+      out.push(pieceLine(node, machine, { ...base, kind: 'edited_added', qty: C - B, delta: C - B }));
+    }
+  }
+  if (!out.length) {   // الأوردر معدّل شكلاً بس الصندوق مطابق — معلومة بدون تصحيح
+    for (const [k, c] of cur) if (c > 0) out.push(pieceLine(node, machine, { kind: 'edited', sku: bySku.get(k)?.sku || k,
+      variantId: bySku.get(k)?.variant?.id || null, qty: c, delta: 0, note: 'الصندوق مطابق للأوردر الحالي' }));
+  }
+  return out;
+}
+
+// ─── §PIECES::aggregate — خريطة لكل variant ───
+function aggregatePieces(lines) {
+  const byVariant = {}, unmatched = [];
+  for (const l of lines) {
+    if (!l.variantId) { unmatched.push(l); continue; }
+    const v = byVariant[l.variantId] ||= { sku: l.sku, delta: 0, inOffice: 0, addBack: 0, missing: 0, unknownQty: 0, lines: [] };
+    if (l.sku && !v.sku) v.sku = l.sku;
+    if (l.delta < 0) v.inOffice += -l.delta;
+    if (l.delta > 0) v.addBack += l.delta;
+    v.delta += l.delta;
+    if (l.kind === 'missing') v.missing += l.qty;
+    if (l.unknown) v.unknownQty += l.qty;
+    v.lines.push(l);
+  }
+  return { byVariant, unmatched };
+}
+
+// ─── §PIECES::D1 ───
+async function d1InChunks(db, makeSql, values, extraBinds = []) {
+  const out = [];
+  for (let i = 0; i < values.length; i += PIECES_IN_CHUNK) {
+    const part = values.slice(i, i + PIECES_IN_CHUNK);
+    const res = await db.prepare(makeSql(part.map(() => '?').join(','))).bind(...extraBinds, ...part).all();
+    out.push(...(res.results || []));
+  }
+  return out;
+}
+async function readBoxes(db, orderNames) {
+  if (!orderNames.length) return new Map();
+  const rows = await d1InChunks(db, ph => `SELECT order_name, extra, timestamp FROM logs
+    WHERE tool = 'pack_checker' AND type = 'packed' AND order_name IN (${ph}) ORDER BY timestamp DESC`, orderNames);
+  rows.sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
+  return latestBoxes(rows);
+}
+// أداة الحذف: `delta` = −(الكمية اللي اتشالت)، والنتيجة success/warning بس هي اللي اتنفّذت فعلاً.
+async function readRemovals(db, orderNames) {
+  const out = new Map();   // orderName → [{ sku, qty, at }]
+  if (!orderNames.length) return out;
+  const rows = await d1InChunks(db, ph => `SELECT order_name, sku, delta, extra, timestamp FROM logs
+    WHERE tool = 'order_item_remover' AND type = 'remove_item' AND order_name IN (${ph})`, orderNames);
+  for (const r of rows) {
+    let e = r.extra; if (typeof e === 'string') { try { e = JSON.parse(e); } catch { e = null; } }
+    const res = e?.result; if (res && res !== 'success' && res !== 'warning') continue;
+    const qty = Math.abs(Number(r.delta) || 0); if (!qty || !r.sku) continue;
+    (out.get(r.order_name) || out.set(r.order_name, []).get(r.order_name)).push({ sku: normSku(r.sku), qty, at: r.timestamp });
+  }
+  return out;
+}
+async function readLedgerPieces(db) {
+  const rows = await db.prepare(`SELECT id, source, order_id, order_name, machine, variant_id, sku, barcode, status, created_at
+    FROM ${LEDGER_TABLE} WHERE status IN ('pending', 'missing') ORDER BY created_at ASC, id ASC LIMIT ?`)
+    .bind(LEDGER_LIST_MAX + 1).all();
+  return rows.results || [];
+}
+function ledgerLines(rows) {
+  const out = [], grouped = new Map();
+  for (const r of rows) {
+    const pending = r.status === 'pending' && r.source === LEDGER_SRC_PARTIAL;
+    const missing = r.status === 'missing';
+    if (!pending && !missing) continue;
+    const key = `${pending ? 'p' : 'm'}|${r.order_id}|${r.variant_id || r.barcode || r.sku}`;
+    const g = grouped.get(key) || { r, n: 0, since: r.created_at };
+    g.n++; grouped.set(key, g);
+  }
+  for (const [key, g] of grouped) {
+    const pending = key.startsWith('p|');
+    out.push({
+      kind: pending ? 'partial' : 'missing', orderId: g.r.order_id, orderName: g.r.order_name, machine: g.r.machine || null,
+      whereabouts: pending ? WA_VALUES.OFFICE : null, sku: g.r.sku || null, variantId: g.r.variant_id || null,
+      qty: g.n, delta: pending ? -g.n : 0, since: g.since, unknown: false,
+      note: pending ? 'تسليم جزئي — القطعة مستنية الرجوع للمخزن' : 'قطعة ناقصة مسجّلة — عجز حقيقي لحد المراجعة',
+    });
+  }
+  return out;
+}
+
+// ─── §PIECES::fetch details (دفعات صغيرة + تزامن محدود) ───
+async function fetchPieceDetails(env, token, ids, flags, costLog) {
+  const byId = new Map(), failed = [];
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += PIECES_DETAIL_CHUNK) chunks.push(ids.slice(i, i + PIECES_DETAIL_CHUNK));
+  let next = 0;
+  const worker = async () => {
+    while (next < chunks.length) {
+      const chunk = chunks[next++];
+      try {
+        const data = await shopifyGQL(env, token, PIECES_DETAIL_QUERY,
+          { ids: chunk.map(c => c.gid), wr: !!flags.wr, wret: chunk.some(c => c.s2) }, 'officePiecesDetail', costLog);
+        for (const n of (data.data?.nodes || [])) if (n?.id) byId.set(n.id, n);
+        for (const c of chunk) if (!byId.has(c.gid)) failed.push(c.name);
+      } catch (e) { for (const c of chunk) failed.push(c.name); }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PIECES_DETAIL_CONCURRENCY, chunks.length) }, worker));
+  return { byId, failed };
+}
+
+// ─── §PIECES::handler ───
+async function handleOfficePieces(env, request, url) {
+  assertEnv(env, 'shopify');
+  const refresh = url.searchParams.get('refresh') === '1';
+  if (!refresh && _piecesCache && Date.now() - _piecesCache.at < PIECES_CACHE_TTL_MS)
+    return json({ ..._piecesCache.data, cached: true }, 200, request);
+
+  const token = await getAccessToken(env);
+  const costLog = [];
+  const [retPage, edPage] = await Promise.all([
+    fetchStep1Page(env, token, QUEUE_Q_RETURNED, 'piecesReturned', costLog, QUEUE_QUERY, QUEUE_PAGE_SIZE, QUEUE_MAX_PAGES),
+    fetchStep1Page(env, token, QUEUE_Q_EDITED,   'piecesEdited',   costLog, QUEUE_QUERY, QUEUE_PAGE_SIZE, QUEUE_MAX_PAGES),
+  ]);
+
+  // اختيار الأوردرات: ماكينتها بنفس أولوية البوابتين + العهدة `Office` فعلاً (الميتافيلد هو الحقيقة)
+  const seen = new Set(), picked = [];
+  let mismatches = 0;
+  for (const n of retPage.nodes) {
+    const id = n.legacyResourceId; if (!id || seen.has(id)) continue;
+    const machine = returnedMachineOf(n); if (!machine) continue;
+    const wa = machine === 's1' ? n.w1?.value : n.w2?.value;
+    if (wa !== WA_VALUES.OFFICE) { if (hasOfficeTag(n, machine)) mismatches++; continue; }
+    seen.add(id); picked.push({ node: n, machine, kind: 'returned' });
+  }
+  for (const n of edPage.nodes) {
+    const id = n.legacyResourceId; if (!id || seen.has(id) || n.cancelledAt) continue;
+    const machine = editedMachineOf(n); if (!machine) continue;
+    const wa = machine === 's1' ? n.w1?.value : n.w2?.value;
+    if (wa !== WA_VALUES.OFFICE) { if (hasOfficeTag(n, machine)) mismatches++; continue; }
+    if (!(machine === 's1' ? n.p1?.value : n.p2?.value)) continue;     // مش مغلّف = مفيش صندوق
+    seen.add(id); picked.push({ node: n, machine, kind: 'edited' });
+  }
+
+  // تفاصيل البنود من شوبيفاي (لايف) — مرتجعة محتاجة refunds، والكل محتاج البنود
+  const warnings = [];
+  const retItems = picked.filter(p => p.kind === 'returned').map(p => ({ gid: p.node.id, name: p.node.name, s2: p.machine === 's2' }));
+  const edItems  = picked.filter(p => p.kind === 'edited').map(p => ({ gid: p.node.id, name: p.node.name, s2: p.machine === 's2' }));
+  const [retDet, edDet] = [await fetchPieceDetails(env, token, retItems, { wr: true }, costLog),
+                           await fetchPieceDetails(env, token, edItems, { wr: false }, costLog)];
+  const failedOrders = [...retDet.failed, ...edDet.failed];
+
+  // لقطات الصندوق + سجل أداة الحذف من D1
+  let boxes = new Map(), removals = new Map();
+  try {
+    const boxNames = picked.filter(p => p.kind === 'edited' || p.machine === 's1').map(p => p.node.name);
+    boxes = await readBoxes(env.DB, boxNames);
+    removals = await readRemovals(env.DB, picked.filter(p => p.kind === 'edited').map(p => p.node.name));
+  } catch (e) { warnings.push(`قراءة سجل التغليف/الحذف فشلت (${e.message}) — الأوردرات المعدّلة تنبيه بس`); }
+
+  const lines = [];
+  for (const p of picked) {
+    const det = (p.kind === 'returned' ? retDet : edDet).byId.get(p.node.id);
+    if (!det) continue;   // فشل جلبه — في failedOrders
+    const node = { ...p.node, ...det };
+    const stage = p.machine === 's1' ? 'S1' : 'S2';
+    const boxRec = boxes.get(`${p.node.name}|${stage}`) || null;
+    if (p.kind === 'returned') {
+      lines.push(...(p.machine === 's1' ? returnedLinesS1(node, boxRec?.box || null) : returnedLinesS2(node)));
+    } else {
+      const rm = new Map();
+      for (const r of (removals.get(p.node.name) || []))
+        if (!boxRec?.at || String(r.at) > String(boxRec.at)) rm.set(r.sku, (rm.get(r.sku) || 0) + r.qty);
+      lines.push(...editedLines(node, p.machine, boxRec, rm));
+    }
+  }
+
+  // الدفتر (التسليم الجزئي + الناقص)
+  let ledgerError = null;
+  try { lines.push(...ledgerLines(await readLedgerPieces(env.DB))); }
+  catch (e) { ledgerError = ledgerMissingMsg(e); warnings.push(`دفتر القطع الراجعة: ${ledgerError} — التسليم الجزئي مش محسوب`); }
+
+  const { byVariant, unmatched } = aggregatePieces(lines);
+  const sum = k => costLog.reduce((s, c) => s + (c[k] || 0), 0);
+  const data = {
+    ok: true, at: new Date().toISOString(),
+    byVariant, unmatched,
+    counts: { orders: picked.length, returned: retItems.length, edited: edItems.length, variants: Object.keys(byVariant).length, mismatches },
+    partial: failedOrders.length > 0 || !!ledgerError || retPage.truncated || edPage.truncated,
+    failedOrders, truncated: retPage.truncated || edPage.truncated, warnings,
+    queryCost: { calls: costLog.length, requestedTotal: sum('requested'), actualTotal: sum('actual') },
+  };
+  _piecesCache = { at: Date.now(), data };
+  return json({ ...data, cached: false }, 200, request);
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -2071,6 +2498,7 @@ export default {
       if (action === 'get_ready_to_warehouse') return await handleReadyQueue(env, request);
       if (action === 'get_ready_edited')       return await handleEditedQueue(env, request);   // v1.10.0 — مشترك لتابَي المعدّلة وتحويل بوسطة
       if (action === 'check_office_tags')      return await handleCheckOfficeTags(env, request, url);   // v1.13.0 — قراءة بحتة، ضغطة يدوية
+      if (action === 'get_office_pieces')      return await handleOfficePieces(env, request, url);      // v1.15.0 — قراءة بحتة، لصفحة الجرد (§PIECES)
 
       // ─── §SCAN ────────────────────────────────────────────────
       if (action === 'scan') {
