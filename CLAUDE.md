@@ -2,7 +2,7 @@
 
 # مرتجعات + لواغي المكتب — Package Transfer To Warehouse (`Package-Transfer-To-Warehouse`)
 
-![version](https://img.shields.io/badge/worker-v1.14.1-blue)
+![version](https://img.shields.io/badge/worker-v1.14.2-blue)
 
 **بتعمل إيه:** بتسجّل رجوع الطرد **للمخزن**. الموظف بيسكن باركود الأوردر
 المرتجع أو الملغي، والأداة بتكتب `custom.package_whereabouts_s1` (أو `_s2`
@@ -21,6 +21,13 @@
 > المسجّلة في `ecommoda-order-lifecycle` → `references/package-whereabouts.md`
 > §5، واللي `Package-Transfer-To-Office/CLAUDE.md` سابها بند مفتوح صريح:
 > «الطرد اللي عهدته `Office` والأوردر ملغي/مرتجع → سكان يرجّعه `Warehouse`».
+
+## ✂️ v1.14.2 — شيل استعلام نوع دورة S2 من الطابور (طلب أحمد 05-12-2026)
+
+- **اتشال:** `S2_CYCLE_QUERY` · `readCycleTypes` · `fetchS2CycleTypes` · `S2_CYCLE_CHUNK` ومعاهم `s2Cycle`/`s2CycleFlags`/`cycleTypeFailed` من رد الطابور. كان أتقل استعلام في الطابور (≈129 للأوردر) لعمود عرض بس.
+- **النتيجة:** عمود «نوع الأوردر» لصفوف S2 = «استبدال/استرجاع» بدون تمييز (الواجهة بتتعامل مع غياب `s2Cycle` أصلاً — `rqTypeLabel`). ⚠️ **استثناء مقصود** من `ecommoda-order-lifecycle` قاعدة ٨ — ده بيلغي بند ② في v1.14.0.
+- ⛔ ممنوع الرجوع لتخمين النوع من `exchangeLineItems`.
+- 🔴 **Promote مطلوب.** `warehouse.min` ما اتغيّرش.
 
 ## ⚡ v1.14.1 — تبسيط `order_items`/`receive_order` + قياس التكلفة (طلب أحمد 05-12-2026)
 

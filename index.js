@@ -78,7 +78,7 @@
 //    — صفر قيمة `type` جديدة، فـRule 7 مالهاش نطاق جديد هنا.
 const TOOL_NAME      = 'metafields_change';
 const SOURCE_TOOL    = 'package_transfer_to_warehouse';
-const WORKER_VERSION = '1.14.1';
+const WORKER_VERSION = '1.14.2';
 
 // ══════════════════════════════════════════════════════════════
 // §CONSTANTS
@@ -198,7 +198,7 @@ const OFFICE_TAG = { s1: 'in_OFFICE_S1', s2: 'in_OFFICE_S2' };
 // ─── §CONSTANTS::caps — سلسلة السقوف التلاتة (worker-builder ⑪) ───
 // ① الواجهة    CHUNK                = —    ← مفيش دفعة: السكان **فوري**، أوردر لكل نداء
 // ② الـ Worker  MAX_BATCH            = —    ← مفيش endpoint بياخد مصفوفة
-// ③ شوبيفاي     QUEUE_PAGE_SIZE=50 · S2_CYCLE_CHUNK=8 · CHECK_PAGE_SIZE=250
+// ③ شوبيفاي     QUEUE_PAGE_SIZE=50 · CHECK_PAGE_SIZE=250
 //
 // 🔴 **v1.13.0: الطابور استعلام واحد بالتاج بكل الحقول** (التمريرتين `STEP1`/`STEP2` اتشالوا — كانوا موجودين
 //    عشان التمريرة الأولى بتمسح آلاف بحقول قليلة؛ مع التاج النتيجة نفسها عشرات فالتمريرة الأولى بقت
@@ -209,7 +209,6 @@ const OFFICE_TAG = { s1: 'in_OFFICE_S1', s2: 'in_OFFICE_S2' };
 //    لو طلع عالي نزّل `QUEUE_PAGE_SIZE` لـ٢٥.
 const QUEUE_PAGE_SIZE = 50;    // صفحة الطابور — كل `ORDER_FIELDS`
 const QUEUE_MAX_PAGES = 20;    // حارس حلقة — ٥٠×٢٠ = ١٬٠٠٠ أوردر (المتوقع عشرات)؛ لو اتضرب `truncated`
-const S2_CYCLE_CHUNK  = 8;     // استعلام نوع دورة S2 (returns + agreements) — ٨ بالظبط: ١٠ = تكلفة 1022 > سقف 1000 (classification-rules §2-D)
 const CHECK_PAGE_SIZE = 250;   // فحص التطابق — حقول خفيفة (`CHECK_QUERY`)
 const CHECK_MAX_PAGES = 100;   // ٢٥٬٠٠٠ لكل سلسلة — حارس حلقة، والاقتطاع بيتعلن
 const SHOPIFY_API_VERSION = '2026-01';
@@ -762,98 +761,13 @@ async function fetchStep1Page(env, token, q, opName, costLog, query, pageSize, m
   return { nodes: out, truncated, pages, op: opName };
 }
 
-// ─── §QUEUE::S2-CYCLE — «استبدال ولا استرجاع؟» لصفوف S2 (v1.7.0 · طلب أحمد 22-10-2026) ───
-// 🔴 `status_2_r_e` بيوصل لـ`Returned` من `Confirmed + RETURN` و`Confirmed + EXCHANGE`
-//    الاتنين، فالميتافيلد **بيضيّع** النوع. المصدر الوحيد: `returns[].exchangeLineItems`
-//    (`ecommoda-order-lifecycle` قاعدة ٨) — **أحدث** دورة مش ملغية (قاعدة ١٥).
-// ⚠️ **`exchange` مؤكَّد، و`return` مش مضمون:** `exchangeLineItems` بيفضل فاضي
-//    للأبد لو الموظف عدّل الأوردر بإيده وشال سطر الاستبدال (`#53531` · `#53701`).
-//    فالواجهة بتكتب «استرجاع» على إنه الأرجح مش المؤكد، ومابنركّبش أي فعل على التفرقة دي.
-// 🔴 **استعلام منفصل مش جوّه `ORDER_FIELDS`** — `returns` محتاجة `read_returns`، ولو
-//    اتحطت في الاستعلام الأساسي غياب الصلاحية كان هيوقّع الطابور كله (S1 كمان).
-//    فشله = `s2Cycle: null` («غير معروف») مش فشل الطابور.
-const S2_CYCLE_QUERY = `
-query WarehouseS2Cycle($ids: [ID!]!) {
-  nodes(ids: $ids) {
-    ... on Order {
-      id
-      name
-      returns(first: 10) {
-        pageInfo { hasNextPage }
-        nodes { id status createdAt closedAt }
-      }
-      agreements(first: 50) {
-        pageInfo { hasNextPage }
-        nodes {
-          id reason happenedAt
-          ... on ReturnAgreement { return { id } }
-          sales(first: 50) { nodes { actionType lineType quantity ... on ProductSale { lineItem { id } } } }
-        }
-      }
-    }
-  }
-}`;
-
-// 🔴 v1.14.0 — **النوع من دفتر المبيعات (`order.agreements`) مش من `exchangeLineItems`** (قاعدة ٨ ·
-//    classification-rules §2-D). نسخة non-throwing من `readCycleTypes()` v1.11.1: دفتر أو `returns` مقصوص
-//    (`hasNextPage`) = النوع **غير معروف** (`null`) بدل رمي يوقّع الدفعة كلها — وفي الواجهة «استبدال/استرجاع».
-//    ⛔ أوردر بلا سجل في الدفتر (`NO_AGREEMENT` — لسه ما اتعالجش) = غير معروف، **مش** استرجاع. متخمّنش.
-//    ⚠️ `agreements(first: 50)` فيها `sales(first: 50)` — التكلفة ≈ 129 للأوردر، فالدفعة ٨ (`S2_CYCLE_CHUNK`).
+// ─── §QUEUE::S2-CYCLE — اتشال (v1.14.2 · قرار أحمد 05-12-2026) ───
+// نوع دورة S2 («استبدال» ولا «استرجاع») ما بقاش بيتقرا من شوبيفاي: كان استعلام منفصل تقيل
+// (`agreements` ≈ 129 للأوردر) لعمود عرض بس. الواجهة بتكتب «استبدال/استرجاع» بدون تمييز.
+// ⚠️ **استثناء مقصود** من `ecommoda-order-lifecycle` قاعدة ٨ (مصدر النوع = دفتر المبيعات) — القرار لأحمد.
+// ⛔ ممنوع نرجّعه بتخمين من `exchangeLineItems`: «غير معروف» أصدق من «استرجاع» تخمين.
 const gidNum = gid => Number(String(gid).split('/').pop());
 const byTimeThenId = (ta, tb, a, b) => String(ta).localeCompare(String(tb)) || (gidNum(a.id) - gidNum(b.id));
-
-function readCycleTypes(order) {
-  if (order.returns?.pageInfo?.hasNextPage || order.agreements?.pageInfo?.hasNextPage)
-    return { cycles: [], truncated: true };
-  const productSales = ag => (ag.sales?.nodes || []).filter(s => s.lineType === 'PRODUCT');
-  const outgoingQty  = ag => productSales(ag)
-    .filter(s => s.actionType === 'ORDER' && s.quantity > 0).reduce((n, s) => n + s.quantity, 0);
-  const ags = [...(order.agreements?.nodes || [])]
-    .sort((a, b) => byTimeThenId(a.happenedAt, b.happenedAt, a, b));
-  const cycles = (order.returns?.nodes || [])
-    .filter(r => !['CANCELED', 'DECLINED'].includes(r.status))
-    .sort((a, b) => byTimeThenId(a.createdAt, b.createdAt, a, b));
-  return { truncated: false, cycles: cycles.map(r => {
-    const i = ags.findIndex(a => a.reason === 'RETURN' && a.return?.id === r.id);
-    if (i === -1) return { returnId: r.id, createdType: null, finalType: null, flags: ['NO_AGREEMENT'] };
-    const before  = new Set(ags.slice(0, i).flatMap(a => productSales(a).map(s => s.lineItem?.id)).filter(Boolean));
-    const editQty = ag => productSales(ag)
-      .filter(s => s.actionType === 'ORDER' || s.actionType === 'RETURN')
-      .filter(s => !(s.quantity < 0 && before.has(s.lineItem?.id)))
-      .reduce((n, s) => n + (s.quantity || 0), 0);
-    const nextRet = ags.findIndex((a, j) => j > i && a.reason === 'RETURN');
-    const edits   = ags.slice(i + 1, nextRet === -1 ? ags.length : nextRet).filter(a => a.reason === 'ORDER_EDIT');
-    const created = outgoingQty(ags[i]);
-    const net     = created + edits.reduce((n, a) => n + editQty(a), 0);
-    const createdType = created > 0 ? 'EXCHANGE' : 'RETURN';
-    const finalType   = net     > 0 ? 'EXCHANGE' : 'RETURN';
-    const flags = [];
-    if (edits.length)              flags.push('EDITED_AFTER_RETURN');
-    if (createdType !== finalType) flags.push('TYPE_CONFLICT');
-    const afterClose = r.closedAt ? edits.filter(a => a.happenedAt > r.closedAt) : [];
-    if (afterClose.length)                   flags.push('EDIT_AFTER_CLOSE');
-    if (afterClose.length && nextRet !== -1) flags.push('EDIT_BETWEEN_CYCLES');
-    return { returnId: r.id, createdType, finalType, outgoingQty: net, flags };
-  }) };
-}
-
-// gid → { type: 'exchange' | 'return' | null, flags: [] } — **أحدث** دورة (قاعدة ١٥). الأعلام بتتعلّم بس (قاعدة ١٣).
-async function fetchS2CycleTypes(env, token, gids, costLog) {
-  const out = new Map();
-  for (let i = 0; i < gids.length; i += S2_CYCLE_CHUNK) {
-    const data = await shopifyGQL(env, token, S2_CYCLE_QUERY,
-      { ids: gids.slice(i, i + S2_CYCLE_CHUNK) }, 'warehouseS2Cycle', costLog);
-    for (const n of (data.data?.nodes || [])) {
-      if (!n) continue;
-      const { cycles, truncated } = readCycleTypes(n);
-      if (truncated) { out.set(n.id, { type: null, flags: ['AGREEMENTS_TRUNCATED'] }); continue; }
-      const cur = cycles[cycles.length - 1];
-      out.set(n.id, !cur ? { type: null, flags: [] }
-        : { type: cur.finalType ? cur.finalType.toLowerCase() : null, flags: cur.flags || [] });
-    }
-  }
-  return out;
-}
 
 // ─── §QUEUE::splitReturnedQueue — الفلتر الاحتياطي + الفرز، من غير أي نداء ───
 // 🔴 **الماكينة بنفس أولوية `ecoWarehouseGate` بالحرف:** S1 لو الحالة `Returned`/`Cancelled` أو الأوردر ملغي
@@ -890,7 +804,7 @@ function queueCostOf(costLog, prefix, detail) {
 //    قبل كده: ٣ استعلامات بالحالة على ~١٨٬٥٠٠ أوردر في آخر ٢٥٠ يوم + تمريرة تفاصيل (أطول سلسلة ٤٩ صفحة).
 // ⚠️ **الرد للواجهة زي ما هو** (نفس `shapeOrder`) + `mismatches` + `queryMode: 'tag'`. و`ordersSince` بقى
 //    `null` (النافذة اتشالت) — الواجهة بتعرضه من الرد، فالسطر بيختفي لوحده.
-// ⚠️ استعلام نوع دورة S2 فاضل منفصل (`returns` محتاجة `read_returns`) — فشله مايوقّعش الطابور.
+// ⚠️ مفيش استعلام لنوع دورة S2 (اتشال v1.14.2) — صفوف S2 بتنزل بلا `s2Cycle` والواجهة بتكتب «استبدال/استرجاع».
 async function handleReadyQueue(env, request) {
   assertEnv(env, 'shopify');
   const token = await getAccessToken(env);
@@ -900,30 +814,11 @@ async function handleReadyQueue(env, request) {
                                     QUEUE_QUERY, QUEUE_PAGE_SIZE, QUEUE_MAX_PAGES);
   const { rows, mismatches } = splitReturnedQueue(page.nodes);
 
-  // 🔴 نوع دورة S2 — لصفوف S2 بس (نفس أولوية `ecoWarehouseGate`: S1 الأول). فشله مايوقّعش الطابور:
-  //    `s2Cycle: null` والواجهة بتكتب «استبدال/استرجاع».
-  let cycleTypeFailed = null;
-  const s2Rows = rows.filter(o => o.s2 === S2_STATUS.RETURNED && !o.cancelledAt && !S1_ELIGIBLE.has(o.s1 || ''));
-  if (s2Rows.length) {
-    try {
-      const cyc = await fetchS2CycleTypes(env, token, s2Rows.map(o => o.orderGid), costLog);
-      for (const o of s2Rows) {
-        const c = cyc.get(o.orderGid);
-        o.s2Cycle = c?.type ?? null;
-        if (c?.flags?.length) o.s2CycleFlags = c.flags;
-      }
-    } catch (e) {
-      cycleTypeFailed = String(e?.message || e).slice(0, 200);
-      for (const o of s2Rows) o.s2Cycle = null;
-    }
-  }
-
   return json({
     ok: true,
     orders: rows,
     mismatches,
     truncated: page.truncated,
-    cycleTypeFailed,
     ordersSince: null,
     queryMode: 'tag',
     fetchedAt: new Date().toISOString(),
