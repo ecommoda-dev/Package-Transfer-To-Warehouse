@@ -2,13 +2,13 @@
 
 # مرتجعات + لواغي المكتب — Package Transfer To Warehouse (`Package-Transfer-To-Warehouse`)
 
-![version](https://img.shields.io/badge/worker-v1.15.0-blue)
+![version](https://img.shields.io/badge/worker-v1.16.0-blue)
 
 **بتعمل إيه:** بتسجّل رجوع الطرد **للمخزن**. الموظف بيسكن باركود الأوردر
 المرتجع أو الملغي، والأداة بتكتب `custom.package_whereabouts_s1` (أو `_s2`
 لدورة الاستبدال/الاسترجاع) بقيمة **`Warehouse`**.
 **مين بيستخدمها:** المخزن
-**الإصدار:** `1.15.0` (`WORKER_VERSION` في `index.js`)
+**الإصدار:** `1.16.0` (`WORKER_VERSION` في `index.js`)
 
 > 🔴 **الريبو ده Worker وبس — مفيش واجهة هنا ومفيش نسخة مستقلة** (نفس قرار
 > `Package-Transfer-To-Office` بالحرف). الواجهة الوحيدة هي
@@ -21,6 +21,15 @@
 > المسجّلة في `ecommoda-order-lifecycle` → `references/package-whereabouts.md`
 > §5، واللي `Package-Transfer-To-Office/CLAUDE.md` سابها بند مفتوح صريح:
 > «الطرد اللي عهدته `Office` والأوردر ملغي/مرتجع → سكان يرجّعه `Warehouse`».
+
+## 📜 v1.16.0 — صف `metafields_change/update` بقى على «عقد الكاتب» (بلاغ PACKAGE-TRANSFER-WRITER-CONTRACT-ISSUE · 15-12-2026)
+
+- 🔴 **شكل `extra` الجديد** في مساري الكتابة — `scan` (التلات modes) و`receive_order`: `{ sourceTool: 'package_transfer_to_warehouse', metafieldKey: 'package_whereabouts_s1' | '_s2' (من v.machine · من غير custom.), newValue: 'Warehouse' (null لو الكتابة فشلت), workerTimestamp (= عمود timestamp للصف), result, stage:'write', machine, mode, … }` — باقي الحقول زي ما هي. `value_before`/`value_after`/`employee` ما اتغيّروا.
+- ⚠️ **استثناء صريح (قرار أحمد 15-12-2026): صف القطعة السايبة** (`receive_item` ← `handleReceiveItem`، `extra.looseItem = true`) **مايتلمسش** — ده استلام قطعة في دفتر الرجوع من غير أي كتابة metafield (`value_before/after` فاضيين)، فمايتحطّلوش `metafieldKey` ولا `newValue` ولا `workerTimestamp`. ⛔ ممنوع تضيفهم، وممنوع تغيّر `type` بتاعه. العقد في `ecommoda-order-lifecycle` Rule 9 بيسري على الصفوف اللي **كتبت metafield**، و`looseItem = true` مستثنى بالنص (G-23).
+- ليه: الصفوف كانت من غير المفتاح فمش ظاهرة لأي query بالمفتاح، ورحلة العهدة (Order-Journey) كانت هتطلع ناقصة. **مفيش عدّ مزدوج** (Flow مابيتابعش `package_whereabouts`) — صفوف الأداة دي هي **السجل الوحيد** لحركة `Office → Warehouse`.
+- صفر تغيير في عقد الرد → مفيش رفع لـ `warehouse.min`. صفر `type` جديد.
+- ✅ `tests/writer-contract.test.mjs` (٢٠ بند · شوبيفاي وهمية + SQLite): `node --no-warnings tests/writer-contract.test.mjs`. اتجرّب إنه **بيفشل** على كود v1.15.0 (٩ بنود). ⚠️ ما اتجرّبش على شوبيفاي/D1 الحقيقيين.
+- 🔴 **تصحيح الصفوف القديمة (2,287 صف — 2,514 ناقص 227 سايبة):** `fix-package-transfer-mfshape.sql` — **بعد النشر** وبعد Time Travel bookmark.
 
 ## ✂️ v1.14.2 — شيل استعلام نوع دورة S2 من الطابور (طلب أحمد 05-12-2026)
 
@@ -816,11 +825,12 @@ const STEP2_MAX_IDS   = 3000;  // حارس دفاعي على عدد المرشّ
 |---|---|
 | ecommoda-worker-builder | **v3.10.0** |
 | ecommoda-constants | **v3.1.0** |
-| ecommoda-order-lifecycle | **v1.15.0** (مطابقة 03-12-2026) |
+| ecommoda-order-lifecycle | **v1.19.0** (سطر عقد الكاتب — Rule 9 · G-23 بس · مطابقة v1.15.0 كانت 03-12-2026) |
 | shopify-graphql-helper | **v2.3.0** |
 | ecommoda-html-builder | **v6.6.0** |
 
 آخر مطابقة: 22-10-2026 · الـ Worker `1.5.0`
+**15-12-2026 · الـ Worker `1.16.0`:** سطر `ecommoda-order-lifecycle` بس اتحدّث (عقد الكاتب). باقي البصمة (worker-builder · constants · shopify-graphql-helper · html-builder) **ماتراجعتش** ولسه على أرقام 22-10-2026.
 🔴 معلّقة: **إنشاء الـ Worker + ربط Builds + `WORKER_SECRET` (سر `warehouse_ops`)
 + `CLIENT_ID`/`CLIENT_SECRET` → Promote** · **تسجيل الأداة ككاتب جديد على
 `metafields_change` في `ecommoda-constants` §7 (بقيمة `extra.sourceTool`)** ·
@@ -828,6 +838,8 @@ const STEP2_MAX_IDS   = 3000;  // حارس دفاعي على عدد المرشّ
 **شبكة الأمان (تقرير دوري) للنافذة المتحرّكة الجديدة — راجع «مسائل مفتوحة»**
 
 ---
+
+آخر تحديث: 15-12-2026 — `1.16.0` (📜 صف `metafields_change/update` بقى فيه `metafieldKey` + `newValue` + `workerTimestamp` في `scan` و`receive_order` — عقد الكاتب · القطعة السايبة مستثناة صراحةً · اختبار جديد · شوف قسم v1.16.0 فوق · بصمة `order-lifecycle` اتحدّثت لـ v1.19.0 بس)
 
 آخر تحديث: 05-12-2026 — `1.15.0` (🧮 `get_office_pieces` — قطع المكتب لصفحة الجرد · قراءة بحتة · Promote للميزة بس)
 
