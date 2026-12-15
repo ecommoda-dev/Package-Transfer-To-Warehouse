@@ -3,8 +3,9 @@
 // Worker: package-transfer-to-warehouse-worker — EcomModa
 // Tool:   قسم استلام المرتجعات (Package Transfer To Warehouse)
 //
-// skills: worker-builder v3.10.0 · constants v3.1.0 · order-lifecycle v1.8.0
+// skills: worker-builder v3.10.0 · constants v3.1.0 · order-lifecycle v1.19.0
 //         · shopify-graphql-helper v1.1.0 · html-builder v6.6.0 — 22-10-2026
+//         (v1.16.0 — 15-12-2026: بصمة order-lifecycle اتحدّثت لسطر عقد الكاتب بس؛ باقي البصمة ماتراجعتش)
 //
 // 🔴 **v1.15.0 (05-12-2026 · طلب أحمد) — `get_office_pieces` (قراءة بحتة · §PIECES):** «قطع في المكتب» لصفحة الجرد.
 //    الجرد بيحسب «المتوقع على الرف» بافتراض إن أي قطعة رجعت لـ Available على الرف؛ الواقع إن القطعة من أوردر ملغي/مرتجع/
@@ -86,7 +87,7 @@
 //    — صفر قيمة `type` جديدة، فـRule 7 مالهاش نطاق جديد هنا.
 const TOOL_NAME      = 'metafields_change';
 const SOURCE_TOOL    = 'package_transfer_to_warehouse';
-const WORKER_VERSION = '1.15.0';
+const WORKER_VERSION = '1.16.0';
 
 // ══════════════════════════════════════════════════════════════
 // §CONSTANTS
@@ -1380,16 +1381,22 @@ async function handleScan(env, request) {
   if (officeTag && !officeTag.ok) warnings.push(untagWarning(officeTag));
 
   const result = error ? 'error' : (warnings.length ? 'warning' : 'success');
+  // 🔴 عقد الكاتب (`ecommoda-order-lifecycle` Rule 9 / G-23): صف `update` كتب metafield لازم يشيل
+  //    `metafieldKey` + `newValue` + `workerTimestamp` (= عمود `timestamp`). `newValue` = null لو الكتابة فشلت.
+  const ts = new Date().toISOString();
   const logged = await safeLog(env, {
     // ⚠️ `update` — القيمة دي **مسجّلة أصلاً** لصف `metafields_change` في
     //    `ecommoda-constants` §7، والفصل بيحصل بـ`extra.sourceTool`. قيمة
     //    `type` جديدة كانت هتفتح بند Rule 7 بلا داعي.
-    tool: TOOL_NAME, type: 'update', employee,
+    tool: TOOL_NAME, type: 'update', employee, timestamp: ts,
     orderId: order.orderId, orderName: order.orderName,
     valueBefore: before, valueAfter: error ? null : WA_TARGET,
     notes: error || [MODE_NOTE[mode]].concat(warnings).filter(Boolean).join(' · ') || null,
     extra: {
       sourceTool: SOURCE_TOOL,
+      metafieldKey:    WA_KEY[v.machine],
+      newValue:        error ? null : WA_TARGET,
+      workerTimestamp: ts,
       result, stage: 'write', machine: machineLabel(v.machine), mode,
       zone: order.zone, courier: order.courier, s1: order.s1, s2: order.s2,
       cancelledAt: order.cancelledAt || undefined,
@@ -1719,13 +1726,18 @@ async function handleReceiveOrder(env, request) {
     warnings.push('قطع الطرد ما اتحددتش من شوبيفاي — الاستلام اتأكد يدويًا من غير سكان القطع');
 
   const result = error ? 'error' : (warnings.length ? 'warning' : 'success');
+  const ts = new Date().toISOString();   // عقد الكاتب (G-23) — نفس `timestamp` الصف و`workerTimestamp`
   const logged = await safeLog(env, {
-    tool: TOOL_NAME, type: 'update', employee,
+    tool: TOOL_NAME, type: 'update', employee, timestamp: ts,
     orderId: order.orderId, orderName: order.orderName,
     valueBefore: before, valueAfter: error ? null : WA_TARGET,
     notes: error || warnings.join(' · ') || null,
     extra: {
-      sourceTool: SOURCE_TOOL, result, stage: 'write', machine: machineLabel(v.machine),
+      sourceTool: SOURCE_TOOL,
+      metafieldKey:    WA_KEY[v.machine],
+      newValue:        error ? null : WA_TARGET,
+      workerTimestamp: ts,
+      result, stage: 'write', machine: machineLabel(v.machine),
       zone: order.zone, courier: order.courier, s1: order.s1, s2: order.s2,
       cancelledAt: order.cancelledAt || undefined,
       packedAt: packedAtOf(order),
@@ -1864,6 +1876,8 @@ async function handleReceiveItem(env, request) {
         invalidatePiecesCache();   // v1.15.0 (§PIECES)
         // ✅ الأثر في السجل — بعد القفل الفعلي بس. `value_before/after` فاضيين
         //    عن قصد: القطعة السايبة **مابتكتبش عهدة الطرد** (دي في `receive_order`).
+        // ⚠️ استثناء صريح من عقد الكاتب (قرار أحمد 15-12-2026 · G-23): الصف ده من غير
+        //    `metafieldKey`/`newValue`/`workerTimestamp` **عن قصد** — مفيش metafield اتكتب. ممنوع تضيفهم.
         const logged = await safeLog(env, {
           tool: TOOL_NAME, type: 'update', employee,
           orderId: row.order_id, orderName: row.order_name,
