@@ -3,8 +3,8 @@
 // Worker: package-transfer-to-warehouse-worker — EcomModa
 // Tool:   قسم استلام المرتجعات (Package Transfer To Warehouse)
 //
-// skills: worker-builder v3.10.0 · constants v3.1.0 · order-lifecycle v1.19.0
-//         · shopify-graphql-helper v1.1.0 · html-builder v6.6.0 — 22-10-2026
+// skills: worker-builder v3.10.0 · constants v6.5.0 · order-lifecycle v1.19.0
+//         · shopify-graphql-helper v3.4.0 · html-builder v6.6.0 — 27-12-2026
 //         (v1.16.0 — 15-12-2026: بصمة order-lifecycle اتحدّثت لسطر عقد الكاتب بس؛ باقي البصمة ماتراجعتش)
 //
 // 🔴 **v1.15.0 (05-12-2026 · طلب أحمد) — `get_office_pieces` (قراءة بحتة · §PIECES):** «قطع في المكتب» لصفحة الجرد.
@@ -87,7 +87,7 @@
 //    — صفر قيمة `type` جديدة، فـRule 7 مالهاش نطاق جديد هنا.
 const TOOL_NAME      = 'metafields_change';
 const SOURCE_TOOL    = 'package_transfer_to_warehouse';
-const WORKER_VERSION = '1.16.0';
+const WORKER_VERSION = '1.17.0';
 
 // ══════════════════════════════════════════════════════════════
 // §CONSTANTS
@@ -220,7 +220,7 @@ const QUEUE_PAGE_SIZE = 50;    // صفحة الطابور — كل `ORDER_FIELDS
 const QUEUE_MAX_PAGES = 20;    // حارس حلقة — ٥٠×٢٠ = ١٬٠٠٠ أوردر (المتوقع عشرات)؛ لو اتضرب `truncated`
 const CHECK_PAGE_SIZE = 250;   // فحص التطابق — حقول خفيفة (`CHECK_QUERY`)
 const CHECK_MAX_PAGES = 100;   // ٢٥٬٠٠٠ لكل سلسلة — حارس حلقة، والاقتطاع بيتعلن
-const SHOPIFY_API_VERSION = '2026-01';
+const SHOPIFY_API_VERSION = '2026-10';
 // ══════════════════════════════════════════════════════════════
 // §CORS — Option B (الأداة بتكتب على شوبيفاي)
 // ══════════════════════════════════════════════════════════════
