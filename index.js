@@ -3,8 +3,9 @@
 // Worker: package-transfer-to-warehouse-worker — EcomModa
 // Tool:   قسم استلام المرتجعات (Package Transfer To Warehouse)
 //
-// skills: worker-builder v3.10.0 · constants v6.5.0 · order-lifecycle v1.19.0
-//         · shopify-graphql-helper v3.4.0 · html-builder v6.6.0 — 27-12-2026
+// skills: worker-builder v4.6.1 · constants v6.5.0 · order-lifecycle v1.19.0
+//         · shopify-graphql-helper v3.4.0 · html-builder v6.6.0 — 28-12-2026
+//         (v1.18.0 — 28-12-2026: اللحاق بـ worker-builder v4.6.1 — `OAUTH_MAX_ATTEMPTS` + سطري «تطبيق شوبيفاي» و«API version» في diag)
 //         (v1.16.0 — 15-12-2026: بصمة order-lifecycle اتحدّثت لسطر عقد الكاتب بس؛ باقي البصمة ماتراجعتش)
 //
 // 🔴 **v1.15.0 (05-12-2026 · طلب أحمد) — `get_office_pieces` (قراءة بحتة · §PIECES):** «قطع في المكتب» لصفحة الجرد.
@@ -87,7 +88,7 @@
 //    — صفر قيمة `type` جديدة، فـRule 7 مالهاش نطاق جديد هنا.
 const TOOL_NAME      = 'metafields_change';
 const SOURCE_TOOL    = 'package_transfer_to_warehouse';
-const WORKER_VERSION = '1.17.0';
+const WORKER_VERSION = '1.18.0';
 
 // ══════════════════════════════════════════════════════════════
 // §CONSTANTS
@@ -220,7 +221,7 @@ const QUEUE_PAGE_SIZE = 50;    // صفحة الطابور — كل `ORDER_FIELDS
 const QUEUE_MAX_PAGES = 20;    // حارس حلقة — ٥٠×٢٠ = ١٬٠٠٠ أوردر (المتوقع عشرات)؛ لو اتضرب `truncated`
 const CHECK_PAGE_SIZE = 250;   // فحص التطابق — حقول خفيفة (`CHECK_QUERY`)
 const CHECK_MAX_PAGES = 100;   // ٢٥٬٠٠٠ لكل سلسلة — حارس حلقة، والاقتطاع بيتعلن
-const SHOPIFY_API_VERSION = '2026-10';
+const SHOPIFY_API_VERSION = '2026-10';   // مصدر واحد لـ shopifyGQL ولـ diag (diagShopifyApp)
 // ══════════════════════════════════════════════════════════════
 // §CORS — Option B (الأداة بتكتب على شوبيفاي)
 // ══════════════════════════════════════════════════════════════
@@ -476,11 +477,13 @@ async function getAccessToken(env) {
   _tokenCache = { token, at: Date.now() };
   return token;
 }
+// ⚠️ اسم الثابت مقصود (⑯ ②) — وصفة الجرد W-oauth-no-retry بتدوّر عليه بالاسم، لأن
+//    MAX_ATTEMPTS بتاعة shopifyGQL في نفس الملف. القيمة والسلوك زي ما هما.
+const OAUTH_MAX_ATTEMPTS = 3;
 async function fetchAccessToken(env) {
-  const MAX_ATTEMPTS = 3;
   let lastErr = null;
 
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+  for (let attempt = 1; attempt <= OAUTH_MAX_ATTEMPTS; attempt++) {
     let resp, text;
     try {
       resp = await fetch(
@@ -498,7 +501,7 @@ async function fetchAccessToken(env) {
       text = await resp.text();
     } catch (e) {
       lastErr = new Error(`OAuth: فشل الاتصال بشوبيفاي — ${e.message}`);
-      if (attempt < MAX_ATTEMPTS) { await new Promise(r => setTimeout(r, 400 * attempt)); continue; }
+      if (attempt < OAUTH_MAX_ATTEMPTS) { await new Promise(r => setTimeout(r, 400 * attempt)); continue; }
       throw lastErr;
     }
 
@@ -507,7 +510,7 @@ async function fetchAccessToken(env) {
       //    و٥xx (عطل مؤقت من شوبيفاي) بيتعاد المحاولة عليهم، غير كده رمي فوري.
       const retriable = resp.status === 429 || resp.status >= 500;
       lastErr = new Error(`OAuth failed: ${resp.status} — ${text.slice(0, 180)}`);
-      if (retriable && attempt < MAX_ATTEMPTS) { await new Promise(r => setTimeout(r, 700 * attempt)); continue; }
+      if (retriable && attempt < OAUTH_MAX_ATTEMPTS) { await new Promise(r => setTimeout(r, 700 * attempt)); continue; }
       throw lastErr;
     }
 
@@ -593,6 +596,36 @@ async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify',
     return data;
   }
   throw lastErr || new Error(`${opName}: فشل غير معروف`);
+}
+
+// ─── §DIAG::shopifyApp — سطرين إلزاميين في `?action=diag` (Step 5A ⑨) ───
+// ① أنهي Custom App الـ Worker واخد منه صلاحياته ② الإصدار المطلوب ↔ اللي شوبيفاي نفّذت بيه فعلًا.
+// مستقلة بنداءها: مابتحتاجش تعديل في `shopifyGQL`، ومابترميش — الفشل سطر أحمر لوحده.
+async function diagShopifyApp(env, token, apiVersion) {
+  const A = 'تطبيق شوبيفاي (Custom App)', V = 'شوبيفاي API version';
+  try {
+    const resp = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/${apiVersion}/graphql.json`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
+      body: JSON.stringify({ query: '{ currentAppInstallation { app { title apiKey } } }' }),
+    });
+    const served = resp.headers.get('X-Shopify-API-Version');
+    const version = {
+      ok: served === apiVersion, label: V,
+      detail: served
+        ? `المطلوب ${apiVersion} · الفعلي ${served}` + (served === apiVersion ? '' : ' — الأداة شغّالة على إصدار غير المكتوب في الكود')
+        : `المطلوب ${apiVersion} · شوبيفاي ما رجّعتش الهيدر X-Shopify-API-Version`,
+    };
+    const data = await resp.json().catch(() => null);
+    const app = data?.data?.currentAppInstallation?.app;
+    const why = data?.errors?.map?.(e => e.message).join(' | ') || `HTTP ${resp.status}`;
+    return [
+      { ok: !!app?.title, label: A, detail: app?.title ? `${app.title} · Client ID ${app.apiKey}` : `تعذّر — ${why}` },
+      version,
+    ];
+  } catch (e) {
+    return [{ ok: false, label: A, detail: e.message }, { ok: false, label: V, detail: `المطلوب ${apiVersion} · ${e.message}` }];
+  }
 }
 
 // ─── §HELPERS::assertEnv ───
@@ -2418,6 +2451,10 @@ async function handleDiag(env, request) {
            !typeOk ? `النوع لازم يبقى ${WA_TYPE} بالحرف — غير كده metafieldsSet بترفض الكتابة كلها`
                    : `قيمة «${WA_TARGET}» مش في قايمة الاختيار`);
     }
+
+    // التطبيق والإصدار (Step 5A ⑨) — نفس ثابت SHOPIFY_API_VERSION اللي shopifyGQL بيستخدمه.
+    // diagShopifyApp مابترميش — الفشل سطر أحمر لوحده.
+    for (const r of await diagShopifyApp(env, token, SHOPIFY_API_VERSION)) push(r.ok, r.label, r.detail);
   } catch (e) {
     push(false, 'شوبيفاي', `FAILED: ${e.message}`);
   }
