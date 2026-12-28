@@ -2,13 +2,13 @@
 
 # مرتجعات + لواغي المكتب — Package Transfer To Warehouse (`Package-Transfer-To-Warehouse`)
 
-![version](https://img.shields.io/badge/worker-v1.16.0-blue)
+![version](https://img.shields.io/badge/worker-v1.17.0-blue)
 
 **بتعمل إيه:** بتسجّل رجوع الطرد **للمخزن**. الموظف بيسكن باركود الأوردر
 المرتجع أو الملغي، والأداة بتكتب `custom.package_whereabouts_s1` (أو `_s2`
 لدورة الاستبدال/الاسترجاع) بقيمة **`Warehouse`**.
 **مين بيستخدمها:** المخزن
-**الإصدار:** `1.16.0` (`WORKER_VERSION` في `index.js`)
+**الإصدار:** `1.17.0` (`WORKER_VERSION` في `index.js`)
 
 > 🔴 **الريبو ده Worker وبس — مفيش واجهة هنا ومفيش نسخة مستقلة** (نفس قرار
 > `Package-Transfer-To-Office` بالحرف). الواجهة الوحيدة هي
@@ -824,13 +824,15 @@ const STEP2_MAX_IDS   = 3000;  // حارس دفاعي على عدد المرشّ
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
 | ecommoda-worker-builder | **v3.10.0** |
-| ecommoda-constants | **v3.1.0** |
+| ecommoda-constants | **v6.5.0** (§1 API Version فقط — باقي البنود ماتراجعتش) |
 | ecommoda-order-lifecycle | **v1.19.0** (سطر عقد الكاتب — Rule 9 · G-23 بس · مطابقة v1.15.0 كانت 03-12-2026) |
-| shopify-graphql-helper | **v2.3.0** |
+| shopify-graphql-helper | **v3.4.0** (§1B ترقية 2026-10 فقط — باقي البنود ماتراجعتش) |
 | ecommoda-html-builder | **v6.6.0** |
 
 آخر مطابقة: 22-10-2026 · الـ Worker `1.5.0`
 **15-12-2026 · الـ Worker `1.16.0`:** سطر `ecommoda-order-lifecycle` بس اتحدّث (عقد الكاتب). باقي البصمة (worker-builder · constants · shopify-graphql-helper · html-builder) **ماتراجعتش** ولسه على أرقام 22-10-2026.
+**آخر مطابقة: 27-12-2026 · الـ Worker `1.17.0`:** سطري `ecommoda-constants` و`shopify-graphql-helper` اتحدّثوا لبند ترقية Shopify Admin API (`2026-01` → `2026-10`) بس — 10 مستندات GraphQL اتفحصت على 2026-10، وكل فلاتر الميتافيلد (`QUEUE_Q_RETURNED` · `QUEUE_Q_EDITED` · سلاسل `ms()` الست في `check_office_tags` بالأرضية ومن غيرها) اتجرّبت قراءة حية ومفيش خطأ. worker-builder · html-builder **ماتراجعوش**.
+🟡 حقل deprecated متساب عن قصد: `ProductVariant.barcode` في `ORDER_ITEMS_FIELDS` (`index.js` ~1493/~1496/~1503) — على 2026-10 بيرجّع أول باركود بس؛ الهجرة لـ `barcodes` مش شرط للـ bump.
 🔴 معلّقة: **إنشاء الـ Worker + ربط Builds + `WORKER_SECRET` (سر `warehouse_ops`)
 + `CLIENT_ID`/`CLIENT_SECRET` → Promote** · **تسجيل الأداة ككاتب جديد على
 `metafields_change` في `ecommoda-constants` §7 (بقيمة `extra.sourceTool`)** ·
@@ -838,6 +840,8 @@ const STEP2_MAX_IDS   = 3000;  // حارس دفاعي على عدد المرشّ
 **شبكة الأمان (تقرير دوري) للنافذة المتحرّكة الجديدة — راجع «مسائل مفتوحة»**
 
 ---
+
+آخر تحديث: 27-12-2026 — `1.17.0` (Shopify Admin API `2026-01` → `2026-10` — رقم الإصدار بس، صفر تغيير منطق)
 
 آخر تحديث: 15-12-2026 — `1.16.0` (📜 صف `metafields_change/update` بقى فيه `metafieldKey` + `newValue` + `workerTimestamp` في `scan` و`receive_order` — عقد الكاتب · القطعة السايبة مستثناة صراحةً · اختبار جديد · شوف قسم v1.16.0 فوق · بصمة `order-lifecycle` اتحدّثت لـ v1.19.0 بس)
 
