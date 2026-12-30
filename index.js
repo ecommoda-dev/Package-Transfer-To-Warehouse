@@ -3,10 +3,17 @@
 // Worker: package-transfer-to-warehouse-worker — EcomModa
 // Tool:   قسم استلام المرتجعات (Package Transfer To Warehouse)
 //
-// skills: worker-builder v4.6.1 · constants v6.5.0 · order-lifecycle v1.19.0
-//         · shopify-graphql-helper v3.4.0 · html-builder v6.6.0 — 28-12-2026
+// skills: worker-builder v4.7.0 · constants v6.5.0 · order-lifecycle v1.19.1
+//         · shopify-graphql-helper v3.4.0 · html-builder v6.6.0 — 30-12-2026
+//         (v1.19.0 — 30-12-2026: بند `LOG_PAGE_MAX` بتاع worker-builder v4.7.0 (🟡) ما اتطبّقش — مش من نطاق الإصلاح)
 //         (v1.18.0 — 28-12-2026: اللحاق بـ worker-builder v4.6.1 — `OAUTH_MAX_ATTEMPTS` + سطري «تطبيق شوبيفاي» و«API version» في diag)
 //         (v1.16.0 — 15-12-2026: بصمة order-lifecycle اتحدّثت لسطر عقد الكاتب بس؛ باقي البصمة ماتراجعتش)
+//
+// 🔴 **v1.19.0 (30-12-2026 · بلاغ أحمد · #72011) — قطع S2 من **كل** مرتجعات الطرد مش الأحدث بس:**
+//    مرتجعين اتعملوا قبل ما الطرد يرجع → لوحة الاستلام عرضت قطعة من تلاتة، والعهدة اتكتبت `Warehouse`
+//    فالقطعتين اختفوا من غير أي رسالة. المرتجعات المحسوبة دلوقتي: كل مرتجع فعّال **اتعمل بعد آخر استلام
+//    رجوع S2** لنفس الأوردر ومش مسجّل في الدفتر (`§RECEIVE::S2-RETURNS`) — في `order_items` و`receive_order`
+//    و`get_office_pieces`. العقد مع الواجهة ما اتغيّرش.
 //
 // 🔴 **v1.15.0 (05-12-2026 · طلب أحمد) — `get_office_pieces` (قراءة بحتة · §PIECES):** «قطع في المكتب» لصفحة الجرد.
 //    الجرد بيحسب «المتوقع على الرف» بافتراض إن أي قطعة رجعت لـ Available على الرف؛ الواقع إن القطعة من أوردر ملغي/مرتجع/
@@ -88,7 +95,7 @@
 //    — صفر قيمة `type` جديدة، فـRule 7 مالهاش نطاق جديد هنا.
 const TOOL_NAME      = 'metafields_change';
 const SOURCE_TOOL    = 'package_transfer_to_warehouse';
-const WORKER_VERSION = '1.18.0';
+const WORKER_VERSION = '1.19.0';
 
 // ══════════════════════════════════════════════════════════════
 // §CONSTANTS
@@ -1509,8 +1516,9 @@ async function safeLog(env, entry) {
 //    · S1 (ملغي / مرتجع قبل التسليم): `refunds.refundLineItems` بتاع سجل الإلغاء
 //      — اللي اتعمل في نفس لحظة `cancelledAt`. القطع اللي اتشالت قبلها بالتسليم
 //      الجزئي **مش فيه** (اتشالت قبل الإلغاء)، فمفيش عدّ مرتين.
-//    · S2 (مرتجع دورة استرجاع/استبدال): `returnLineItems` في آخر Return مش ملغي
-//      = **القطعة القديمة** الراجعة من العميل (مش قطعة الاستبدال — #60513).
+//    · S2 (مرتجع دورة استرجاع/استبدال): `returnLineItems` في **كل** مرتجعات الطرد
+//      (`§RECEIVE::S2-RETURNS` — v1.19.0 · #72011) = **القطع القديمة** الراجعة من
+//      العميل (مش قطعة الاستبدال — #60513).
 const LEDGER_TABLE        = 'warehouse_return_items';
 const LEDGER_SRC_PARTIAL  = 'partial_delivery';
 const LEDGER_SRC_ORDER    = 'order_return';
@@ -1528,7 +1536,7 @@ const ORDER_ITEMS_FIELDS = `
   returns(first: 10) {
     pageInfo { hasNextPage }
     nodes {
-      id status createdAt
+      id name status createdAt
       returnLineItems(first: 50) {
         nodes { quantity ... on ReturnLineItem { fulfillmentLineItem { lineItem { id sku name image { url } variant { id barcode image { url } } } } } }
       }
@@ -1537,19 +1545,64 @@ const ORDER_ITEMS_FIELDS = `
 `;
 const ORDER_WITH_ITEMS_QUERY = `query OrderWithItems($id: ID!) { order(id: $id) { ${ORDER_FIELDS} ${ORDER_ITEMS_FIELDS} } }`;
 
-function addItem(map, li, qty) {
+// `cycle` = الـ Return اللي القطعة جاية منه (S2 بس) — `cycleKeys` فيها عنصر لكل **وحدة** بترتيب الإضافة.
+function addItem(map, li, qty, cycle = null) {
   if (!li?.id || !(qty > 0)) return;
-  const cur = map.get(li.id);
-  if (cur) { cur.qty += qty; return; }
-  map.set(li.id, { lineItemId: li.id, sku: li.sku || null, title: li.name || null,
-                   variantId: li.variant?.id || null, barcode: li.variant?.barcode || null,
-                   imageUrl: li.image?.url || li.variant?.image?.url || null, qty });
+  let cur = map.get(li.id);
+  if (!cur) {
+    cur = { lineItemId: li.id, sku: li.sku || null, title: li.name || null,
+            variantId: li.variant?.id || null, barcode: li.variant?.barcode || null,
+            imageUrl: li.image?.url || li.variant?.image?.url || null, qty: 0 };
+    map.set(li.id, cur);
+  }
+  cur.qty += qty;
+  if (cycle) for (let i = 0; i < qty; i++) (cur.cycleKeys ||= []).push(cycle);
+}
+
+// ─── §RECEIVE::S2-RETURNS — مرتجعات الطرد اللي لسه ما اتستلمتش (v1.19.0 · واقعة #72011) ───
+// 🔴 **الطرد الواحد ممكن يشيل أكتر من مرتجع** — `#72011`: مرتجعين بفرق دقيقتين قبل ما الطرد يرجع،
+//    والاختيار القديم («الأحدث بس») سجّل قطعة من تلاتة والباقي اختفى من غير أي رسالة.
+//    قاعدة ١٥ (`order-lifecycle`: «الأحدث») بتخص **نوع ومرحلة** الدورة، **مش محتوى الطرد**.
+// **المحسوب:** كل مرتجع فعّال اتعمل **بعد** آخر استلام رجوع S2 لنفس الأوردر ومش مسجّل في الدفتر.
+//    مفيش ولا واحد (إعادة استلام) ← الأحدث زي الأول.
+// ⚠️ **اتجاه الخطأ مقصود:** قطعة زيادة (مرتجع قديم ما عدّاش على الأداة) بتبان على الشاشة والموظف
+//    بيعلّمها «ناقصة» · قطعة ناقصة من القايمة محدش بيشوفها.
+// `live` = المرتجعات الفعّالة مرتّبة بـ(createdAt, id) · `settled` = { since, cycles } من `readS2Settled`.
+function pendingS2Returns(live, settled) {
+  const since = Date.parse(settled?.since || '');
+  const open = live.filter(r => !settled?.cycles?.has(r.id)
+    && !(Number.isFinite(since) && Date.parse(r.createdAt) <= since));
+  return open.length ? open : live.slice(-1);
+}
+
+// «استلام رجوع» = صف كتابة ناجحة من الأداة دي على S2 بـ`mode = returned` (أو من غير mode = `receive_order`).
+//    ⛔ مش `edited`/`edited_bosta` (طرد خارج) ولا القطعة السايبة (`looseItem`) — الاتنين مش استلام لمرتجعات الدورة.
+// ⚠️ `+tool` / `+type` بيجبروا SQLite على فهرس `order_id` — فهرس `tool` كان هيمسح مئات آلاف الصفوف.
+const S2_RECEIPT_WHERE = `+tool = ? AND +type = 'update' AND json_valid(extra)
+  AND json_extract(extra,'$.sourceTool') = ? AND json_extract(extra,'$.machine') = 'S2'
+  AND json_extract(extra,'$.looseItem') IS NULL AND COALESCE(json_extract(extra,'$.mode'),'returned') = 'returned'
+  AND json_extract(extra,'$.result') IN ('success','warning')`;
+
+// بيرجّع Map<orderId, { since, cycles:Set }>. فشل قراءة السجل **بيرمي** — من غيره القايمة ممكن تطلع غلط.
+async function readS2Settled(db, orderIds) {
+  const ids = orderIds.map(String);
+  const out = new Map(ids.map(id => [id, { since: null, cycles: new Set() }]));
+  if (!ids.length) return out;
+  const receipts = await d1InChunks(db, ph => `SELECT order_id, MAX(timestamp) AS ts FROM logs
+    WHERE ${S2_RECEIPT_WHERE} AND order_id IN (${ph}) GROUP BY order_id`, ids, [TOOL_NAME, SOURCE_TOOL]);
+  for (const r of receipts) if (out.has(String(r.order_id))) out.get(String(r.order_id)).since = r.ts;
+  try {
+    const rows = await d1InChunks(db, ph => `SELECT order_id, cycle_key FROM ${LEDGER_TABLE}
+      WHERE source = ? AND order_id IN (${ph})`, ids, [LEDGER_SRC_ORDER]);
+    for (const r of rows) out.get(String(r.order_id))?.cycles.add(r.cycle_key);
+  } catch (e) { if (!/no such table/i.test(String(e?.message || ''))) throw e; }   // الدفتر لسه ما اتعملش
+  return out;
 }
 
 // ─── §RECEIVE::itemsFromNode — قطع الطرد الفعلية حسب الماكينة (من الأوردر اللي اتقرا خلاص) ───
 // بيرجّع { items, cycleKey, itemsSource } — و`items = []` معناه «ما قدرناش
 // نحدد القطع» (مش «الطرد فاضي»)، والواجهة بتطلب إقرار صريح قبل الإكمال.
-function itemsFromNode(o, machine) {
+function itemsFromNode(o, machine, settled = null) {
   if (!o) throw new Error('orderItems: الأوردر مارجعش من شوبيفاي');
   const map = new Map();
 
@@ -1560,11 +1613,13 @@ function itemsFromNode(o, machine) {
     const live = (o.returns?.nodes || [])
       .filter(r => r.status !== 'CANCELED' && r.status !== 'DECLINED')
       .sort((a, b) => byTimeThenId(a.createdAt, b.createdAt, a, b));
-    const ret = live[live.length - 1];   // الأحدث بـ(createdAt, id) — `createdAt` لوحده بيتعادل على Returnين في نفس الثانية
-    if (!ret) return { items: [], cycleKey: null, itemsSource: 'none' };
-    for (const n of (ret.returnLineItems?.nodes || []))
-      addItem(map, n.fulfillmentLineItem?.lineItem, n.quantity);
-    return { items: [...map.values()], cycleKey: ret.id, itemsSource: 'return' };
+    if (!live.length) return { items: [], cycleKey: null, itemsSource: 'none' };
+    const rets = pendingS2Returns(live, settled);
+    for (const r of rets)
+      for (const n of (r.returnLineItems?.nodes || []))
+        addItem(map, n.fulfillmentLineItem?.lineItem, n.quantity, r.id);
+    return { items: [...map.values()], cycleKey: rets[rets.length - 1].id, itemsSource: 'return',
+             returns: rets.map(r => ({ id: r.id, name: r.name || null })) };
   }
 
   // S1
@@ -1586,7 +1641,15 @@ function itemsFromNode(o, machine) {
 function unitKey(lineItemId, unitIndex) { return `${lineItemId}#${unitIndex}`; }
 function expandUnits(items) {
   const out = [];
-  for (const it of items) for (let u = 1; u <= it.qty; u++) out.push({ ...it, unitIndex: u, key: unitKey(it.lineItemId, u) });
+  for (const it of items) {
+    const seen = new Map();   // ترقيم الدفتر **جوه كل مرتجع** (نفس اللي كان هيتكتب لو المرتجع لوحده)
+    for (let u = 1; u <= it.qty; u++) {
+      const cycleKey = it.cycleKeys?.[u - 1] || null;
+      const ledgerIndex = (seen.get(cycleKey) || 0) + 1;
+      seen.set(cycleKey, ledgerIndex);
+      out.push({ ...it, unitIndex: u, key: unitKey(it.lineItemId, u), cycleKey, ledgerIndex });
+    }
+  }
   return out;
 }
 
@@ -1639,8 +1702,13 @@ async function handleOrderItems(env, request) {
     return json({ ok: true, result, code: v.code, message: v.message, order, machine: v.machine, ...logged }, 200, request);
   }
 
-  const { items, cycleKey, itemsSource } = itemsFromNode(node, v.machine);
-  return json({ ok: true, result: 'items', order, machine: v.machine, warnings: v.warnings || [],
+  const settled = v.machine === 's2' ? (await readS2Settled(env.DB, [order.orderId])).get(String(order.orderId)) : null;
+  const { items, cycleKey, itemsSource, returns } = itemsFromNode(node, v.machine, settled);
+  // تنبيه عرض بس — مابيدخلش `receive_order` (استلام سليم مايتسجّلش `warning`).
+  const warnings = [...(v.warnings || [])];
+  if ((returns?.length || 0) > 1)
+    warnings.push(`الطرد ده عليه ${returns.length} مرتجعات (${returns.map(r => r.name).filter(Boolean).join('، ')}) — القطع تحت مجمّعة منهم كلهم`);
+  return json({ ok: true, result: 'items', order, machine: v.machine, warnings,
     items, cycleKey, itemsSource, itemsUnknown: items.length === 0,
     queryCost: { calls: costLog.length, requested: costLog.reduce((t, c) => t + (c.requested || 0), 0),
       actual: costLog.reduce((t, c) => t + (c.actual || 0), 0), detail: costLog } }, 200, request);
@@ -1687,7 +1755,8 @@ async function handleReceiveOrder(env, request) {
   if (v.level === 'warn' && !ack)
     return conflict409(request, { ok: false, result: 'needs_ack', code: v.code, message: v.message, warnings: v.warnings || [] });
 
-  const { items, cycleKey, itemsSource } = itemsFromNode(node, v.machine);
+  const settled = v.machine === 's2' ? (await readS2Settled(env.DB, [order.orderId])).get(String(order.orderId)) : null;
+  const { items, cycleKey, itemsSource, returns } = itemsFromNode(node, v.machine, settled);
   const units = expandUnits(items);
   const scannedMap = new Map();
   for (const s of scanned) {
@@ -1741,8 +1810,8 @@ async function handleReceiveOrder(env, request) {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
       const res = await env.DB.batch(units.map(u => {
         const isMissing = missing.includes(u.key);
-        return stmt.bind(LEDGER_SRC_ORDER, cycleKey, String(order.orderId), order.orderName,
-          machineLabel(v.machine), u.lineItemId, u.variantId, u.sku, u.barcode, u.title, u.unitIndex,
+        return stmt.bind(LEDGER_SRC_ORDER, u.cycleKey || cycleKey, String(order.orderId), order.orderName,
+          machineLabel(v.machine), u.lineItemId, u.variantId, u.sku, u.barcode, u.title, u.ledgerIndex,
           isMissing ? 'missing' : 'received', now, employee,
           isMissing ? null : now, isMissing ? null : employee, isMissing ? null : scannedMap.get(u.key));
       }));
@@ -1779,6 +1848,7 @@ async function handleReceiveOrder(env, request) {
       warnings: warnings.length ? warnings : undefined,
       officeTag: officeTagExtra(officeTag),
       itemByItem: true, itemsSource, cycleKey: cycleKey || undefined,
+      cycleKeys: (returns?.length || 0) > 1 ? returns.map(r => r.id) : undefined,
       units: units.length, unitsMissing: missingUnits.length || undefined,
       // 1.9.0: تفاصيل المنتجات في السجل — SKU وعدد القطع (وعدد الناقص) لكل صنف. الواجهة بتعرضها في تاب «سجل العمليات».
       items: unitsSummary(units, missing),
@@ -1954,7 +2024,7 @@ async function handleReceiveItem(env, request) {
 //    ① ملغي/مرتجع (S1 `Cancelled`/`Returned`+إلغاء · S2 `Returned`) + تاج المكتب + عهدة `Office`:
 //       الكمية = سطور الـ refund اللي `restockType` بتاعها CANCEL/RETURN/LEGACY_RESTOCK (**لكل سطر**، مش للأوردر كله —
 //       مقيس حيًا `#67195`: ٢ من ٥ سطور). S1: refund في حدود ١٠ دقايق من `cancelledAt` (نفس `itemsFromNode` — بيستبعد
-//       refund التسليم الجزئي الأقدم). S2: refund بعد إنشاء أحدث Return مش ملغي.
+//       refund التسليم الجزئي الأقدم). S2: refund بعد إنشاء أقدم مرتجع لسه ما اتستلمش (§RECEIVE::S2-RETURNS).
 //       الخصم = `min(refund, كمية الصندوق)` لو لقطة التغليف موجودة (قطعة اتضافت بعد التغليف مش في الصندوق = على الرف).
 //    ② تسليم جزئي: سطور الدفتر `warehouse_return_items` بحالة `pending` ومصدر `partial_delivery` (refund CANCEL اتعمل وقت
 //       الإزالة — مقيس `#68273`). الخصم = عدد السطور.
@@ -2088,16 +2158,15 @@ function returnedLinesS1(node, box) {
   }
   return out;
 }
-// ① مرتجع S2 — أحدث Return مش ملغي + refund بعده بنوع restock
-function returnedLinesS2(node) {
+// ① مرتجع S2 — مرتجعات الطرد اللي لسه ما اتستلمتش (§RECEIVE::S2-RETURNS) + refund بعد أقدمها بنوع restock
+function returnedLinesS2(node, settled = null) {
   const rets = node.returns;
   if (!rets) return [unknownLine(node, 's2', 'returned', 'بيانات المرتجع ناقصة')];
   if (rets.pageInfo?.hasNextPage) return [unknownLine(node, 's2', 'returned', 'دورات المرتجع أكتر من المعروض — الرقم مش مؤكد')];
   const live = (rets.nodes || []).filter(r => !S2_RETURN_DEAD.has(r.status))
     .sort((a, b) => byTimeThenId(a.createdAt, b.createdAt, a, b));
-  const ret = live[live.length - 1];
-  if (!ret) return [unknownLine(node, 's2', 'returned', 'مفيش مرتجع فعّال على الأوردر')];
-  const from = Date.parse(ret.createdAt);
+  if (!live.length) return [unknownLine(node, 's2', 'returned', 'مفيش مرتجع فعّال على الأوردر')];
+  const from = Date.parse(pendingS2Returns(live, settled)[0].createdAt);
   const { byId } = lineIndex(node);
   const restocked = new Map(), sinceBy = new Map();
   let truncated = false;
@@ -2314,6 +2383,12 @@ async function handleOfficePieces(env, request, url) {
     removals = await readRemovals(env.DB, picked.filter(p => p.kind === 'edited').map(p => p.node.name));
   } catch (e) { warnings.push(`قراءة سجل التغليف/الحذف فشلت (${e.message}) — الأوردرات المعدّلة تنبيه بس`); }
 
+  // مرتجعات S2 اللي اتستلمت قبل كده مابتتعدّش تاني. فشل القراءة = تنبيه بلا رقم (مش تخمين).
+  let s2Settled = null;
+  try {
+    s2Settled = await readS2Settled(env.DB, picked.filter(p => p.kind === 'returned' && p.machine === 's2').map(p => p.node.legacyResourceId));
+  } catch (e) { warnings.push(`قراءة سجل الاستلام فشلت (${e.message}) — مرتجعات S2 تنبيه بس`); }
+
   const lines = [];
   for (const p of picked) {
     const det = (p.kind === 'returned' ? retDet : edDet).byId.get(p.node.id);
@@ -2322,7 +2397,9 @@ async function handleOfficePieces(env, request, url) {
     const stage = p.machine === 's1' ? 'S1' : 'S2';
     const boxRec = boxes.get(`${p.node.name}|${stage}`) || null;
     if (p.kind === 'returned') {
-      lines.push(...(p.machine === 's1' ? returnedLinesS1(node, boxRec?.box || null) : returnedLinesS2(node)));
+      if (p.machine === 's1') lines.push(...returnedLinesS1(node, boxRec?.box || null));
+      else if (s2Settled) lines.push(...returnedLinesS2(node, s2Settled.get(String(p.node.legacyResourceId))));
+      else lines.push(unknownLine(node, 's2', 'returned', 'قراءة سجل الاستلام فشلت — مش بنحسب قطعه'));
     } else {
       const rm = new Map();
       for (const r of (removals.get(p.node.name) || []))

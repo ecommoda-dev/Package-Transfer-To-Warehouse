@@ -2,13 +2,13 @@
 
 # مرتجعات + لواغي المكتب — Package Transfer To Warehouse (`Package-Transfer-To-Warehouse`)
 
-![version](https://img.shields.io/badge/worker-v1.18.0-blue)
+![version](https://img.shields.io/badge/worker-v1.19.0-blue)
 
 **بتعمل إيه:** بتسجّل رجوع الطرد **للمخزن**. الموظف بيسكن باركود الأوردر
 المرتجع أو الملغي، والأداة بتكتب `custom.package_whereabouts_s1` (أو `_s2`
 لدورة الاستبدال/الاسترجاع) بقيمة **`Warehouse`**.
 **مين بيستخدمها:** المخزن
-**الإصدار:** `1.18.0` (`WORKER_VERSION` في `index.js`)
+**الإصدار:** `1.19.0` (`WORKER_VERSION` في `index.js`)
 
 > 🔴 **الريبو ده Worker وبس — مفيش واجهة هنا ومفيش نسخة مستقلة** (نفس قرار
 > `Package-Transfer-To-Office` بالحرف). الواجهة الوحيدة هي
@@ -21,6 +21,21 @@
 > المسجّلة في `ecommoda-order-lifecycle` → `references/package-whereabouts.md`
 > §5، واللي `Package-Transfer-To-Office/CLAUDE.md` سابها بند مفتوح صريح:
 > «الطرد اللي عهدته `Office` والأوردر ملغي/مرتجع → سكان يرجّعه `Warehouse`».
+
+## 🔴 v1.19.0 — طرد عليه أكتر من مرتجع: كل القطع مش أحدث مرتجع بس (بلاغ أحمد · `#72011` · 30-12-2026)
+
+**الواقعة:** مرتجعين بفرق دقيقتين (`R1` = `Black/45` + `White/45` · `R2` = `White/45`) قبل ما الطرد يرجع. لوحة الاستلام عرضت قطعة `R2` بس، والعهدة اتكتبت `Warehouse` والتاج اتشال — القطعتين ما اتسجلوش ومفيش أي رسالة. (الفلوس والمخزون على شوبيفاي كانوا على التلات قطع.)
+
+**السبب:** `itemsFromNode` و`returnedLinesS2` كانوا بياخدوا `live[live.length - 1]`. قاعدة ١٥ في `ecommoda-order-lifecycle` («اقرا الأحدث») بتخص **نوع ومرحلة** الدورة — ⛔ **مش محتوى الطرد**.
+
+**القاعدة دلوقتي (`§RECEIVE::S2-RETURNS`):** كل مرتجع فعّال **اتعمل بعد آخر استلام رجوع S2** لنفس الأوردر **ومش مسجّل في الدفتر**. مفيش ولا واحد ← الأحدث (إعادة استلام).
+- «استلام رجوع» = صف `update` ناجح من الأداة دي، `machine = S2`، `mode = returned` أو من غير `mode`. ⛔ `edited`/`edited_bosta` والقطعة السايبة (`looseItem`) **مش** استلام.
+- الدفتر: سطر لكل قطعة بـ`cycle_key` = المرتجع بتاعها، و`unit_index` بيترقّم **جوه المرتجع**. مفتاح الشاشة (`lineItemId#n`) زي ما هو — **الواجهة ما اتلمستش** ومفيش رفع `warehouse.min`.
+- `order_items` بيرجّع تنبيه «الطرد ده عليه N مرتجعات» (عرض بس — مابيخلّيش الاستلام `warning`). صف السجل فيه `extra.cycleKeys` لو أكتر من مرتجع.
+- ⚠️ **اتجاه الخطأ مقصود:** مرتجع قديم ما عدّاش على الأداة خالص ممكن يظهر كقطعة زيادة — الموظف يعلّمها «ناقصة». العكس (قطعة مختفية) محدش بيشوفه.
+- ⚠️ استعلام السجل بـ`+tool`/`+type` عن قصد (فهرس `order_id`) — من غيرها أوردر بلا استلام سابق بيمسح كل صفوف `metafields_change`.
+- **قبل الإصلاح:** الحصر على ٢١٥ أوردر S2 طلّع ١٥ قطعة ما اتسجلتش في ١٢ أوردر (`#72011` · `#64897` · `#64419` · `#59945` · `#60117` · `#61315` · `#62676` · `#66277` · `#67763` · `#68876` · `#69307` · `#69709`). **مفيش backfill** — المستلَم قبل كده مابيرجعش يظهر.
+- ✅ `tests/multi-return.test.mjs` (٢٠ بند): `node --no-warnings tests/multi-return.test.mjs`. ١٣ منهم بيفشلوا على v1.18.0. استعلامي D1 اتجرّبوا قراءة على الحقيقي. ⚠️ **ما اتجرّبش استلام حي بمرتجعين.**
 
 ## 📜 v1.16.0 — صف `metafields_change/update` بقى على «عقد الكاتب» (بلاغ PACKAGE-TRANSFER-WRITER-CONTRACT-ISSUE · 15-12-2026)
 
@@ -76,7 +91,7 @@
 | المصدر | الشرط | `delta` |
 |---|---|---|
 | ملغي S1 | تاج `in_OFFICE_S1` + `Cancelled`/`cancelledAt` + عهدة `Office` | `−min(refund, الصندوق)` لكل سطر — refund في حدود ١٠ دقايق من `cancelledAt` (نفس `itemsFromNode`) |
-| مرتجع S2 | تاج `in_OFFICE_S2` + `status_2_r_e = Returned` + عهدة `Office` | `−refund` (`restockType` CANCEL/RETURN/LEGACY_RESTOCK) بعد إنشاء أحدث Return مش ملغي |
+| مرتجع S2 | تاج `in_OFFICE_S2` + `status_2_r_e = Returned` + عهدة `Office` | `−refund` (`restockType` CANCEL/RETURN/LEGACY_RESTOCK) بعد إنشاء أقدم مرتجع لسه ما اتستلمش (v1.19.0) |
 | تسليم جزئي | الدفتر `pending` ومصدر `partial_delivery` | `−عدد السطور` |
 | معدّل | تاج + `Confirmed`/`Confirmed + Edit`/`Confirmed + EXCHANGE` + مغلّف + `Office` | **`C − B`**: B كمية الصندوق (آخر صف `packed` في D1 — `extra.fingerprint`) · C الحالي `unfulfilledQuantity`. شيل (CS `restock:true`) → سالب · إضافة → موجب · **اللي اتشال بأداة الحذف (`restock:false` — صف `remove_item` بعد وقت التغليف) → صفر** |
 | ناقصة | الدفتر `missing` | **صفر** — عجز حقيقي، معلومة بس |
@@ -523,7 +538,7 @@ function computeOrdersSince() {
 - 🔴 **السطر بيتعلّم «اتسلّم» مايتمسحش** (قرار أحمد) — الدفتر سجل مش طابور.
 - 🔴 **قطع الطرد مش `currentQuantity`** (الإلغاء/المرتجع بيصفّرها — مقيس حي):
   S1 = `refunds.refundLineItems` بتاع سجل الإلغاء (`createdAt` في حدود ١٠ دقايق
-  من `cancelledAt`) · S2 = `returnLineItems` في آخر Return مش `CANCELED`/`DECLINED`
+  من `cancelledAt`) · S2 = `returnLineItems` في **كل** مرتجعات الطرد (v1.19.0 · `§RECEIVE::S2-RETURNS`) مش `CANCELED`/`DECLINED`
   = **القطعة القديمة** الراجعة (مش قطعة الاستبدال). مفيش مصدر = `itemsUnknown`
   والاستلام بتأكيد يدوي (`itemsUnknownAck`) من غير سطور دفتر.
 - 🔴 **S1 و S2 استعلامين منفصلين** — بلوك `returns` محتاج `read_returns`؛ في
@@ -823,9 +838,9 @@ const STEP2_MAX_IDS   = 3000;  // حارس دفاعي على عدد المرشّ
 
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
-| ecommoda-worker-builder | **v4.6.1** |
+| ecommoda-worker-builder | **v4.7.0** |
 | ecommoda-constants | **v6.5.0** (§1 API Version فقط — باقي البنود ماتراجعتش) |
-| ecommoda-order-lifecycle | **v1.19.0** (سطر عقد الكاتب — Rule 9 · G-23 بس · مطابقة v1.15.0 كانت 03-12-2026) |
+| ecommoda-order-lifecycle | **v1.19.1** (Rule 15 — «الأحدث» للنوع والمرحلة مش لمحتوى الطرد · مطابقة كاملة v1.15.0 كانت 03-12-2026) |
 | shopify-graphql-helper | **v3.4.0** (§1B ترقية 2026-10 فقط — باقي البنود ماتراجعتش) |
 | ecommoda-html-builder | **v10.7.0** (الواجهة في الهب) |
 
@@ -843,6 +858,8 @@ const STEP2_MAX_IDS   = 3000;  // حارس دفاعي على عدد المرشّ
 **شبكة الأمان (تقرير دوري) للنافذة المتحرّكة الجديدة — راجع «مسائل مفتوحة»**
 
 ---
+
+آخر تحديث: 30-12-2026 — `1.19.0` (🔴 قطع S2 من كل مرتجعات الطرد مش الأحدث بس — `#72011` · استلام وجرد · `multi-return.test.mjs` · الواجهة ما اتلمستش · بند `LOG_PAGE_MAX` 🟡 من worker-builder v4.7.0 ما اتطبّقش)
 
 آخر تحديث: 28-12-2026 — `1.18.0` (اللحاق بـ worker-builder v4.6.1: `OAUTH_MAX_ATTEMPTS` + سطري التطبيق والإصدار في `diag` + الكاشف v3.2 — صفر تغيير منطق في الكتابة)
 
